@@ -8,11 +8,14 @@ pub mod sticker;
 /// Ensures the linker retains all plugin static slices registered via `linkme`.
 pub fn link_all() {
     std::hint::black_box(&downloader::dl::PLUGIN_DL);
+    std::hint::black_box(&downloader::play::PLUGIN_PLAY);
+    std::hint::black_box(&downloader::spotify::PLUGIN_SPOTIFY);
     std::hint::black_box(&general::del::PLUGIN_DEL);
     std::hint::black_box(&general::info::PLUGIN_INFO);
     std::hint::black_box(&general::menu::PLUGIN_MENU);
     std::hint::black_box(&general::ping::PLUGIN_PING);
     std::hint::black_box(&general::rvo::PLUGIN_RVO);
+    std::hint::black_box(&general::tagall::PLUGIN_TAGALL);
     std::hint::black_box(&media::convert::PLUGIN_CONVERT);
     std::hint::black_box(&media::hd::PLUGIN_HD);
     std::hint::black_box(&owner::clearsession::PLUGIN_CLEARSESSION);

@@ -4,6 +4,7 @@ pub mod fb;
 pub mod http;
 pub mod ig;
 pub mod media;
+pub mod music;
 pub mod omdown;
 pub mod threads;
 pub mod tt;

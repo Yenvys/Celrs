@@ -98,6 +98,16 @@ pub trait BotActions: Send + Sync {
             "downloader tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    fn play_audio(&self, _query: &str, _with_info_card: bool) -> BotResult<()> {
+        Err(cel_types::BotError::Download(
+            "pemutar musik tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn tagall_group(&self, _message: &str) -> BotResult<()> {
+        Err(cel_types::BotError::WhatsApp(
+            "tagall grup tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn convert_media(&self, _format: &str) -> BotResult<()> {
         Err(cel_types::BotError::PluginExec(
             "konversi media tidak tersedia di konteks ini".to_owned(),

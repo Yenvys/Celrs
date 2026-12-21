@@ -294,6 +294,72 @@ impl BotActions for WaBotActions {
         ))
     }
 
+    fn play_audio(&self, query: &str, with_info_card: bool) -> BotResult<()> {
+        self.block_on(async {
+            if with_info_card {
+                downloader::music::spotify_and_send(
+                    &self.msg_ctx,
+                    &self.throttle,
+                    &self.ban,
+                    query,
+                )
+                .await
+            } else {
+                downloader::music::play_and_send(
+                    &self.msg_ctx,
+                    &self.throttle,
+                    &self.ban,
+                    query,
+                )
+                .await
+            }
+        })
+    }
+
+    fn tagall_group(&self, message: &str) -> BotResult<()> {
+        if !self.msg_ctx.info.source.is_group {
+            return Err(BotError::WhatsApp(
+                "perintah ini hanya bisa digunakan di dalam grup".to_owned(),
+            ));
+        }
+        let chat = &self.msg_ctx.info.source.chat;
+        let meta = self
+            .block_on(self.msg_ctx.client.groups().fetch_metadata(chat))
+            .map_err(|e| BotError::WhatsApp(format!("gagal mengambil daftar member grup: {e}")))?;
+
+        let mut mentions = Vec::with_capacity(meta.participants.len());
+        let mut mention_lines = Vec::with_capacity(meta.participants.len());
+        for p in &meta.participants {
+            let target_jid = p
+                .phone_number
+                .as_ref()
+                .map(|pn| pn.to_non_ad())
+                .unwrap_or_else(|| p.jid.to_non_ad());
+            let label = target_jid.user.as_str();
+            mention_lines.push(format!("> ◦ @{label}"));
+            mentions.push(target_jid.to_string());
+        }
+
+        let body = format!(
+            "♯ *MENTION ALL*\n\
+             > *Pesan:* {message}\n\
+             > *Total:* {} Member\n\n\
+             {}",
+            mentions.len(),
+            mention_lines.join("\n")
+        );
+
+        let mut ci = self.msg_ctx.build_quote_context();
+        ci.mentioned_jid = mentions;
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some(body);
+        ext.context_info = waproto::protobuf::MessageField::some(ci);
+        let mut payload = wa::Message::default();
+        payload.extended_text_message = waproto::protobuf::MessageField::some(ext);
+
+        self.send_message_with_repair(chat, payload, true)
+    }
+
     fn convert_media(&self, format: &str) -> BotResult<()> {
         self.block_on(media_ops::convert_and_send(
             &self.msg_ctx,

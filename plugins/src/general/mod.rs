@@ -3,6 +3,7 @@ pub mod info;
 pub mod menu;
 pub mod ping;
 pub mod rvo;
+pub mod tagall;
 
 pub(crate) fn format_uptime(secs: u64) -> String {
     let d = secs / 86_400;
