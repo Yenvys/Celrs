@@ -8,9 +8,10 @@ use crate::serializer::build_incoming;
 use crate::session_cleanup;
 use crate::throttle::SendThrottle;
 use crate::view_once;
-use cel_core::{BotConfig, LoginMethod, redact_log};
+use cel_core::{BotConfig, LoginMethod, collect_stats, normalize_phone_digits, redact_log};
 use cel_store::RuntimeState;
 use cel_types::{LogoutReason, ShutdownReason};
+use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +23,8 @@ use whatsapp_rust::wacore::store::traits::{Backend, DeviceStore, ProtocolStore};
 use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event, UnavailableType};
 
 const MAINTENANCE_INTERVAL_SECS: u64 = 600;
+const WATCHDOG_INTERVAL_SECS: u64 = 300;
+const WATCHDOG_COOLDOWN_SECS: u64 = 1800;
 const TC_RETENTION_SECS: i64 = 7 * 86_400;
 
 fn now_secs() -> i64 {
@@ -57,6 +60,165 @@ fn spawn_maintenance(store: Arc<SqliteStore>, db_path: String) -> JoinHandle<()>
             }
             if let Err(err) = DeviceStore::maintenance(&*store).await {
                 tracing::warn!(error = %err, "SQLite store maintenance gagal");
+            }
+        }
+    })
+}
+
+fn check_root_disk_pct() -> Option<(u64, String)> {
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("df")
+            .args(["-P", "-h", "/"])
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = stdout.lines().nth(1)?;
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            let pct = cols[4].trim_end_matches('%').parse::<u64>().ok()?;
+            return Some((pct, format!("{}/{} ({})", cols[2], cols[1], cols[4])));
+        }
+    }
+    None
+}
+
+fn recent_ssh_accepted() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("journalctl")
+            .args(["-u", "ssh", "-n", "15", "--since", "5 minutes ago", "--no-pager", "-o", "short-iso"])
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            return String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| l.contains("Accepted "))
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn spawn_vps_watchdog(
+    client: Arc<Client>,
+    cfg: Arc<BotConfig>,
+    state: Arc<RuntimeState>,
+    ban: Arc<BanState>,
+    throttle: Arc<SendThrottle>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let period = Duration::from_secs(WATCHDOG_INTERVAL_SECS);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        let mut cooldowns: HashMap<&'static str, Instant> = HashMap::new();
+        let mut seen_ssh: Vec<String> = Vec::new();
+
+        loop {
+            ticker.tick().await;
+            if !state.vps_watch() {
+                continue;
+            }
+
+            let alerts = tokio::task::spawn_blocking(|| {
+                let mut found: Vec<(&'static str, String)> = Vec::new();
+                let stats = collect_stats();
+
+                if let (Some(total), Some(avail)) = (stats.mem_total_kb, stats.mem_avail_kb)
+                    && total > 0
+                {
+                    let used = total.saturating_sub(avail);
+                    let pct = (used * 100) / total;
+                    if pct >= 92 {
+                        found.push((
+                            "ram",
+                            format!(
+                                "RAM kritis: {pct}% ({} / {})",
+                                cel_core::format_bytes(used * 1024),
+                                cel_core::format_bytes(total * 1024)
+                            ),
+                        ));
+                    }
+                }
+                if let Some([l1, _, _]) = stats.load_avg
+                    && l1 >= (stats.cpu_cores as f64) * 1.8
+                {
+                    found.push((
+                        "cpu",
+                        format!("Load CPU tinggi: {l1:.2} ({} core)", stats.cpu_cores),
+                    ));
+                }
+                if let Some((pct, desc)) = check_root_disk_pct()
+                    && pct >= 88
+                {
+                    found.push(("disk", format!("Disk hampir penuh: {desc}")));
+                }
+                let ssh_hits = recent_ssh_accepted();
+                (found, ssh_hits)
+            })
+            .await;
+
+            let Ok((mut issues, ssh_hits)) = alerts else {
+                continue;
+            };
+
+            let now = Instant::now();
+            let mut lines: Vec<String> = Vec::new();
+            for (kind, msg) in issues.drain(..) {
+                if cooldowns
+                    .get(kind)
+                    .is_some_and(|t| now.saturating_duration_since(*t).as_secs() < WATCHDOG_COOLDOWN_SECS)
+                {
+                    continue;
+                }
+                cooldowns.insert(kind, now);
+                lines.push(format!("> • {msg}"));
+            }
+            for hit in ssh_hits {
+                if !seen_ssh.contains(&hit) {
+                    if seen_ssh.len() > 64 {
+                        seen_ssh.clear();
+                    }
+                    seen_ssh.push(hit.clone());
+                    let short: String = hit.chars().take(140).collect();
+                    lines.push(format!("> • SSH Login: `{short}`"));
+                }
+            }
+            if lines.is_empty() {
+                continue;
+            }
+
+            let mut owners: Vec<String> = cfg
+                .owners
+                .iter()
+                .map(|n| normalize_phone_digits(n))
+                .filter(|n| !n.is_empty())
+                .collect();
+            if owners.is_empty()
+                && let Some(pn) = client.pn()
+            {
+                let n = normalize_phone_digits(&pn.to_string());
+                if !n.is_empty() {
+                    owners.push(n);
+                }
+            }
+            if owners.is_empty() {
+                continue;
+            }
+
+            let text = format!("⚠️ *VPS WATCHDOG ALERT*\n{}", lines.join("\n"));
+            for num in owners {
+                let owner_str = format!("{num}@s.whatsapp.net");
+                if !ban.may_send(&owner_str, Instant::now()) {
+                    continue;
+                }
+                if let Ok(jid) = owner_str.parse::<Jid>() {
+                    throttle.wait(&owner_str).await;
+                    let _ = client
+                        .send(whatsapp_rust::SendRequest::new(&jid, wa::Message::text(&text)))
+                        .await;
+                }
             }
         }
     })
@@ -343,8 +505,16 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
             .await;
     }
 
+    let watchdog_client = bot.client();
     let handle = bot.spawn();
     let maint_task = spawn_maintenance(backend, db_str);
+    let watchdog_task = spawn_vps_watchdog(
+        watchdog_client,
+        Arc::clone(&cfg),
+        Arc::clone(&state),
+        Arc::clone(&ban_state),
+        Arc::clone(&throttle),
+    );
 
     let exit_reason = tokio::select! {
         reason = shutdown_signal() => reason,
@@ -360,6 +530,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
 
     tracing::info!("Mematikan bot ({exit_reason})...");
     maint_task.abort();
+    watchdog_task.abort();
     let _report = handle.shutdown().await;
     exit_reason
 }

@@ -24,6 +24,8 @@ pub struct PersistedState {
     pub prefixes: Option<Vec<String>>,
     #[serde(default)]
     pub no_prefix: Option<bool>,
+    #[serde(default)]
+    pub vps_watch: bool,
 }
 
 impl Default for PersistedState {
@@ -36,6 +38,7 @@ impl Default for PersistedState {
             defense: DefenseConfig::default(),
             prefixes: None,
             no_prefix: None,
+            vps_watch: false,
         }
     }
 }
@@ -155,6 +158,14 @@ impl RuntimeState {
             s.prefixes = prefixes;
             s.no_prefix = no_prefix;
         })
+    }
+
+    pub fn vps_watch(&self) -> bool {
+        self.inner.read().map(|g| g.vps_watch).unwrap_or(false)
+    }
+
+    pub fn set_vps_watch(&self, enabled: bool) -> BotResult<()> {
+        self.update_and_save(|s| s.vps_watch = enabled)
     }
 
     pub fn is_plugin_disabled(&self, name: &str) -> bool {

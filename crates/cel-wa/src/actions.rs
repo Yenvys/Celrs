@@ -391,6 +391,18 @@ impl BotActions for WaBotActions {
         Ok((target.to_string_lossy().into_owned(), len))
     }
 
+    fn vps_watch_enabled(&self) -> bool {
+        self.state.vps_watch()
+    }
+
+    fn set_vps_watch(&self, enabled: bool) -> BotResult<()> {
+        self.state.set_vps_watch(enabled)
+    }
+
+    fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
+        tokio::task::spawn_blocking(work);
+    }
+
     fn google_search(&self, query: &str, news_only: bool) -> BotResult<Vec<SearchResultItem>> {
         let q = query.to_owned();
         self.block_on(async move {

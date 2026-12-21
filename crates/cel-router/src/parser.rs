@@ -17,7 +17,7 @@ pub fn parse_command(body: &str, prefixes: &[String]) -> Result<ParsedCommand, S
 
 fn parse_sigil_command(rest: &str, prefix: String, used_prefix: bool) -> Option<ParsedCommand> {
     let first = rest.chars().next()?;
-    if first != '>' && first != '$' {
+    if first != '>' && first != '$' && first != '~' {
         return None;
     }
     let after = rest[first.len_utf8()..].trim();
@@ -65,7 +65,7 @@ pub fn parse_command_with_options(
         });
     }
 
-    // Direct `>` (eval) and `$` (exec) shortcuts work even without the configured prefix.
+    // Direct `>` (eval), `$` (exec), and `~` (vps) shortcuts work even without the configured prefix.
     if let Some(sigil) = parse_sigil_command(trimmed, String::new(), false) {
         return Ok(sigil);
     }

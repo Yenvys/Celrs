@@ -24,6 +24,7 @@ pub fn link_all() {
     std::hint::black_box(&owner::prefix::PLUGIN_PREFIX);
     std::hint::black_box(&owner::restart::PLUGIN_RESTART);
     std::hint::black_box(&owner::spyrvo::PLUGIN_SPYRVO);
+    std::hint::black_box(&owner::vps::PLUGIN_VPS);
     std::hint::black_box(&search::google::PLUGIN_GOOGLE);
     std::hint::black_box(&sticker::qc::PLUGIN_QC);
     std::hint::black_box(&sticker::s::PLUGIN_S);

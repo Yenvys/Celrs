@@ -43,7 +43,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         } else {
             flags.join(", ")
         };
-        let cmd_prefix = if matches!(meta.name, ">" | "$") {
+        let cmd_prefix = if matches!(meta.name, ">" | "$" | "~") {
             ""
         } else {
             ctx.prefix.as_str()

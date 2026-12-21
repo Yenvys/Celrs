@@ -31,7 +31,7 @@ fn handle_menu(ctx: &PluginContext) -> BotResult<()> {
         if is_filtered && !matches_category(meta.category, &filter) {
             continue;
         }
-        let cmd_disp = if matches!(meta.name, ">" | "$") {
+        let cmd_disp = if matches!(meta.name, ">" | "$" | "~") {
             meta.name.to_owned()
         } else {
             format!("{}{}", ctx.prefix, meta.name)

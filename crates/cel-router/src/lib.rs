@@ -153,6 +153,11 @@ mod tests {
         assert_eq!(exec_prefixed.command, "$");
         assert_eq!(exec_prefixed.query, "git status");
         assert_eq!(exec_prefixed.prefix, "!");
+
+        let vps_direct = parse_command("~stat", &prefixes).unwrap();
+        assert_eq!(vps_direct.command, "~");
+        assert_eq!(vps_direct.query, "stat");
+        assert_eq!(vps_direct.prefix, "");
     }
 
     #[test]

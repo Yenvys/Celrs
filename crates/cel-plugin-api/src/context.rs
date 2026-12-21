@@ -138,6 +138,17 @@ pub trait BotActions: Send + Sync {
             "penyimpanan media ke host tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    fn vps_watch_enabled(&self) -> bool {
+        false
+    }
+    fn set_vps_watch(&self, _enabled: bool) -> BotResult<()> {
+        Err(cel_types::BotError::Store(
+            "pengaturan watchdog VPS tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
+        std::thread::spawn(work);
+    }
     fn google_search(&self, _query: &str, _news_only: bool) -> BotResult<Vec<SearchResultItem>> {
         Err(cel_types::BotError::PluginExec(
             "pencarian web tidak tersedia di konteks ini".to_owned(),
