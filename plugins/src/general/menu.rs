@@ -58,6 +58,14 @@ fn handle_menu(ctx: &PluginContext) -> BotResult<()> {
         &ctx.msg.caller.push_name
     };
     let runtime = super::format_uptime(ctx.actions.uptime_secs());
+    let (prefixes, _) = ctx.actions.prefix_config();
+    let prefix_disp = if !ctx.prefix.is_empty() {
+        ctx.prefix.clone()
+    } else if prefixes.is_empty() {
+        "none".to_owned()
+    } else {
+        prefixes.join(" ")
+    };
 
     let mut sections = vec![
         format!(
@@ -69,11 +77,10 @@ fn handle_menu(ctx: &PluginContext) -> BotResult<()> {
         format!(
             "♯ *Information*\n\
              > *Mode:* `{}`\n\
-             > *Prefix:* `{}`\n\
+             > *Prefix:* `{prefix_disp}`\n\
              > *Total:* {visible_count} Commands\n\
              > *Runtime:* {runtime}",
             ctx.actions.current_mode(),
-            ctx.prefix,
         ),
         format!(
             "_Ketik `{}{} <kategori>` untuk filter, atau `{}info <cmd>` untuk detail._",

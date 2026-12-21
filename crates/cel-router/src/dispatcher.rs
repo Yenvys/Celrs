@@ -37,7 +37,8 @@ pub fn dispatch(
         return DispatchOutcome::Skipped(SkipReason::BugDetected(threat));
     }
 
-    let parsed = match parse_command_with_options(&msg.body, &cfg.prefixes, cfg.no_prefix) {
+    let (prefixes, no_prefix) = state.effective_prefixes(&cfg.prefixes, cfg.no_prefix);
+    let parsed = match parse_command_with_options(&msg.body, &prefixes, no_prefix) {
         Ok(p) => p,
         Err(reason) => return DispatchOutcome::Skipped(reason),
     };

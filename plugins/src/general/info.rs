@@ -125,6 +125,15 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         "Chat Pribadi".to_owned()
     };
 
+    let (prefixes, _) = ctx.actions.prefix_config();
+    let prefix_disp = if !ctx.prefix.is_empty() {
+        ctx.prefix.clone()
+    } else if prefixes.is_empty() {
+        "none".to_owned()
+    } else {
+        prefixes.join(" ")
+    };
+
     ctx.reply(format!(
         "♯ *INFO BOT — {}*\n\
          > *Versi:* v{} | *Platform:* {}/{}\n\
@@ -148,7 +157,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         stats.os,
         stats.arch,
         ctx.actions.current_mode(),
-        ctx.prefix,
+        prefix_disp,
         rt.lang,
         super::format_uptime(ctx.actions.uptime_secs()),
         ctx.plugins.len(),

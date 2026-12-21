@@ -32,6 +32,18 @@ pub trait BotActions: Send + Sync {
     fn bot_name(&self) -> &str;
     fn current_mode(&self) -> BotMode;
     fn set_mode(&self, mode: BotMode) -> BotResult<()>;
+    fn prefix_config(&self) -> (Vec<String>, bool) {
+        (vec![".".to_owned()], false)
+    }
+    fn set_prefix_config(
+        &self,
+        _prefixes: Option<Vec<String>>,
+        _no_prefix: Option<bool>,
+    ) -> BotResult<()> {
+        Err(cel_types::BotError::Store(
+            "pengaturan prefix tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn request_restart(&self);
     fn uptime_secs(&self) -> u64;
     fn rss_kb(&self) -> Option<u64> {

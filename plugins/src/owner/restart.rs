@@ -1,16 +1,273 @@
+use super::run_command_with_timeout;
 use cel_core::messages;
 use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestartAction {
+    Plain,
+    Help,
+    Update {
+        pull: bool,
+        force_pull: bool,
+        build: bool,
+    },
+}
+
+fn parse_restart_args(raw: &str) -> RestartAction {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return RestartAction::Plain;
+    }
+
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+
+    if tokens.iter().any(|t| matches!(t.as_str(), "help" | "-h" | "--help")) {
+        return RestartAction::Help;
+    }
+
+    let pull = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "pull" | "update" | "up" | "gh" | "get" | "git" | "-p" | "-u" | "--pull" | "--update"
+        )
+    });
+    let force_pull = tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "force" | "-f" | "--force" | "hard"));
+    let no_build = tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "--no-build" | "nobuild"));
+    let build = !no_build
+        && (pull
+            || tokens
+                .iter()
+                .any(|t| matches!(t.as_str(), "build" | "rebuild" | "-b" | "--build")));
+
+    if !pull && !build {
+        return RestartAction::Help;
+    }
+
+    RestartAction::Update {
+        pull,
+        force_pull,
+        build,
+    }
+}
+
+fn find_cargo_bin() -> (PathBuf, Option<PathBuf>) {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let cargo_dir = PathBuf::from(home).join(".cargo").join("bin");
+        let exe = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let candidate = cargo_dir.join(exe);
+        if candidate.is_file() {
+            return (candidate, Some(cargo_dir));
+        }
+    }
+    (PathBuf::from("cargo"), None)
+}
+
+fn run_step(
+    bin: &Path,
+    args: &[&str],
+    extra_path: Option<&Path>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if let Some(dir) = extra_path {
+        let cur = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![dir.to_path_buf()];
+        paths.extend(std::env::split_paths(&cur));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+    let (stdout, stderr, status, timed_out) = run_command_with_timeout(cmd, timeout)
+        .map_err(|e| format!("gagal menjalankan `{}`: {e}", bin.display()))?;
+    if timed_out {
+        return Err(format!("perintah timeout ({} detik)", timeout.as_secs()));
+    }
+    let out_s = String::from_utf8_lossy(&stdout).trim().to_owned();
+    let err_s = String::from_utf8_lossy(&stderr).trim().to_owned();
+    let ok = status.is_some_and(|s| s.success());
+    if !ok {
+        let detail = if !err_s.is_empty() {
+            err_s
+        } else if !out_s.is_empty() {
+            out_s
+        } else {
+            format!("exit code {:?}", status.and_then(|s| s.code()))
+        };
+        return Err(detail);
+    }
+    Ok(if out_s.is_empty() { err_s } else { out_s })
+}
+
+fn git_short_head() -> String {
+    run_step(Path::new("git"), &["rev-parse", "--short", "HEAD"], None, GIT_TIMEOUT)
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+fn is_release_running() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.contains("release")))
+        .unwrap_or(true)
+}
 
 #[cel_plugin(
     name = "restart",
     aliases = ["restart", "reboot"],
     category = "owner",
-    description = "Memulai ulang proses bot secara bersih",
+    usage = "[pull|update|build|help]",
+    description = "Restart bot, opsional tarik update dari GitHub & build ulang binary",
     owner_only = true
 )]
 fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
-    let _ = ctx.react("🔄");
-    let _ = ctx.reply(messages::ok("Memulai ulang proses bot..."));
-    ctx.actions.request_restart();
-    Ok(())
+    match parse_restart_args(&ctx.query) {
+        RestartAction::Plain => {
+            let _ = ctx.react("🔄");
+            let _ = ctx.reply(messages::ok("Memulai ulang proses bot..."));
+            ctx.actions.request_restart();
+            Ok(())
+        }
+        RestartAction::Help => ctx.reply(messages::format_usage(
+            &ctx.prefix,
+            &format!("{} [pull|build]", ctx.command),
+            &[
+                &ctx.command,
+                &format!("{} pull (git pull dari GitHub, build jika ada update, lalu restart)", ctx.command),
+                &format!("{} pull -f (fetch + reset --hard origin lalu build & restart)", ctx.command),
+                &format!("{} build (compile ulang binary lalu restart)", ctx.command),
+            ],
+            &["Jika `git pull` atau `cargo build` gagal, bot tidak restart agar sesi tetap aman."],
+            "Restart & Update Bot (GitHub)",
+        )),
+        RestartAction::Update {
+            pull,
+            force_pull,
+            build,
+        } => {
+            let _ = ctx.react("⏳");
+            let before = git_short_head();
+            let mut summary = vec!["♯ *UPDATE & RESTART*".to_owned()];
+            let mut changed = false;
+
+            if pull {
+                let pull_res = if force_pull {
+                    let branch = run_step(
+                        Path::new("git"),
+                        &["rev-parse", "--abbrev-ref", "HEAD"],
+                        None,
+                        GIT_TIMEOUT,
+                    )
+                    .unwrap_or_else(|_| "main".to_owned());
+                    let target = format!("origin/{branch}");
+                    run_step(Path::new("git"), &["fetch", "origin", &branch], None, GIT_TIMEOUT)
+                        .and_then(|_| run_step(Path::new("git"), &["reset", "--hard", &target], None, GIT_TIMEOUT))
+                } else {
+                    run_step(Path::new("git"), &["pull", "--ff-only"], None, GIT_TIMEOUT)
+                };
+
+                match pull_res {
+                    Ok(msg) => {
+                        let after = git_short_head();
+                        changed = before != after;
+                        let first_line = msg.lines().last().unwrap_or("ok");
+                        summary.push(format!("> *Git:* `{before}` -> `{after}` ({first_line})"));
+                    }
+                    Err(err) => {
+                        let _ = ctx.react("❌");
+                        let short: String = err.chars().take(600).collect();
+                        return ctx.reply(messages::error(&format!("`git pull` gagal:\n{short}")));
+                    }
+                }
+            }
+
+            let should_build = build && (!pull || changed || !is_release_running());
+            if should_build {
+                let (cargo_bin, cargo_dir) = find_cargo_bin();
+                let release = is_release_running();
+                let profile = if release { "release" } else { "debug" };
+                let t0 = Instant::now();
+                let build_args: Vec<&str> = if release {
+                    vec!["build", "--release", "--bin", "cel-bot"]
+                } else {
+                    vec!["build", "--bin", "cel-bot"]
+                };
+
+                match run_step(&cargo_bin, &build_args, cargo_dir.as_deref(), BUILD_TIMEOUT) {
+                    Ok(_) => {
+                        let secs = t0.elapsed().as_secs();
+                        summary.push(format!("> *Build:* `{profile}` selesai dalam {secs}s"));
+                    }
+                    Err(err) => {
+                        let _ = ctx.react("❌");
+                        let tail: String = err
+                            .lines()
+                            .rev()
+                            .take(12)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return ctx.reply(messages::error(&format!("`cargo build` gagal:\n{tail}")));
+                    }
+                }
+            } else if pull && !changed {
+                summary.push("> *Build:* dilewati (sudah versi terbaru)".to_owned());
+            }
+
+            summary.push("> Memulai ulang proses bot...".to_owned());
+            let _ = ctx.react("🔄");
+            let _ = ctx.reply(summary.join("\n"));
+            ctx.actions.request_restart();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_restart_modes_accurately() {
+        assert_eq!(parse_restart_args(""), RestartAction::Plain);
+        assert_eq!(parse_restart_args("help"), RestartAction::Help);
+        assert_eq!(
+            parse_restart_args("pull"),
+            RestartAction::Update {
+                pull: true,
+                force_pull: false,
+                build: true,
+            }
+        );
+        assert_eq!(
+            parse_restart_args("update -f --no-build"),
+            RestartAction::Update {
+                pull: true,
+                force_pull: true,
+                build: false,
+            }
+        );
+        assert_eq!(
+            parse_restart_args("build"),
+            RestartAction::Update {
+                pull: false,
+                force_pull: false,
+                build: true,
+            }
+        );
+    }
 }

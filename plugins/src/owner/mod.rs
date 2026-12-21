@@ -10,6 +10,7 @@ pub mod eval;
 pub mod exec;
 pub mod fm;
 pub mod mode;
+pub mod prefix;
 pub mod restart;
 pub mod spyrvo;
 

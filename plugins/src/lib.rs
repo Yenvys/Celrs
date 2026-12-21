@@ -21,6 +21,7 @@ pub fn link_all() {
     std::hint::black_box(&owner::exec::PLUGIN_EXEC);
     std::hint::black_box(&owner::fm::PLUGIN_FM);
     std::hint::black_box(&owner::mode::PLUGIN_MODE);
+    std::hint::black_box(&owner::prefix::PLUGIN_PREFIX);
     std::hint::black_box(&owner::restart::PLUGIN_RESTART);
     std::hint::black_box(&owner::spyrvo::PLUGIN_SPYRVO);
     std::hint::black_box(&search::google::PLUGIN_GOOGLE);

@@ -19,12 +19,18 @@ struct FmState {
     prev: Option<PathBuf>,
 }
 
+fn default_doc_base(bot_root: &Path) -> PathBuf {
+    bot_root.join("data").join("Doc")
+}
+
 impl FmState {
     fn new() -> Self {
-        let initial = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let doc_base = default_doc_base(&root);
+        let _ = fs::create_dir_all(&doc_base);
         Self {
-            home: initial.clone(),
-            cwd: initial,
+            home: doc_base.clone(),
+            cwd: doc_base,
             prev: None,
         }
     }
@@ -375,6 +381,52 @@ fn cmd_ls(cwd: &Path, home: &Path, prev: Option<&Path>, args: &[String]) -> BotR
     Ok(out.join("\n"))
 }
 
+fn resolve_save_dest(
+    cwd: &Path,
+    home: &Path,
+    prev: Option<&Path>,
+    raw: Option<&str>,
+) -> String {
+    let Some(arg) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        let mut s = cwd.to_string_lossy().into_owned();
+        if !s.ends_with(std::path::MAIN_SEPARATOR) {
+            s.push(std::path::MAIN_SEPARATOR);
+        }
+        return s;
+    };
+    let dir_hint = arg.ends_with('/') || arg.ends_with('\\');
+    let resolved = resolve_path(cwd, home, prev, arg);
+    let mut s = resolved.to_string_lossy().into_owned();
+    if dir_hint && !s.ends_with(std::path::MAIN_SEPARATOR) {
+        s.push(std::path::MAIN_SEPARATOR);
+    }
+    s
+}
+
+fn save_media_to_dest(
+    ctx: &PluginContext,
+    cwd: &Path,
+    home: &Path,
+    prev: Option<&Path>,
+    raw_dest: Option<&str>,
+) -> BotResult<()> {
+    let dest = resolve_save_dest(cwd, home, prev, raw_dest);
+    let _ = ctx.react("⏳");
+    match ctx.actions.save_quoted_media(&dest) {
+        Ok((saved_path, bytes)) => {
+            let _ = ctx.react("✅");
+            ctx.reply(messages::ok(&format!(
+                "Media disimpan ({}) ke `{saved_path}`",
+                fmt_size(bytes as u64)
+            )))
+        }
+        Err(err) => {
+            let _ = ctx.react("❌");
+            ctx.reply(messages::error(&format!("Gagal menyimpan media: {err}")))
+        }
+    }
+}
+
 #[cel_plugin(
     name = "fm",
     aliases = [
@@ -384,7 +436,7 @@ fn cmd_ls(cwd: &Path, home: &Path, prev: Option<&Path>, args: &[String]) -> BotR
     category = "owner",
     owner_only = true,
     usage = "<cmd linux> [argumen]",
-    description = "File manager bergaya perintah Linux (ls, cd, pwd, cat, mkdir, rm, cp, mv, find, tree, getfile, savefile)"
+    description = "File manager bergaya Linux (base di data/Doc, tetap bebas akses folder lain)"
 )]
 fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
     let caller_cmd = ctx.command.to_ascii_lowercase();
@@ -397,17 +449,33 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             };
             return ctx.reply(messages::format_usage(
                 &ctx.prefix,
-                "fm <cmd linux> [arg]",
+                "fm <cmd> [arg]",
                 &[
-                    "ls -a | dir (daftar isi direktori)",
-                    "cd <path> | pwd (pindah / cek direktori)",
-                    "cat <file> | head -n 20 <file> | tail <file>",
-                    "mkdir <dir> | touch <file> | write <file> <isi>",
-                    "cp [-r] <src> <dst> | mv <src> <dst> | rm [-rf] <path>",
-                    "find [dir] <pola> | tree [-L 2] | stat <path> | du [dir]",
-                    "getfile <file> | savefile [nama] (kirim/simpan media)",
+                    "ls [-a] [dir]",
+                    "dir [dir]",
+                    "cd <path|~|->",
+                    "pwd",
+                    "cat <file>",
+                    "head -n 20 <file>",
+                    "tail -n 20 <file>",
+                    "mkdir <dir>",
+                    "touch <file>",
+                    "write <file> <isi>",
+                    "cp [-r] <src> <dst>",
+                    "mv <src> <dst>",
+                    "rm [-rf] <path>",
+                    "find [dir] <pola>",
+                    "tree [-L 2] [dir]",
+                    "stat <path>",
+                    "du [dir]",
+                    "getfile <file>",
+                    "savefile [sub/nama]",
                 ],
-                &[&format!("Working directory saat ini: `{cwd_disp}`")],
+                &[
+                    &format!("Working directory saat ini: `{cwd_disp}`"),
+                    "Semua perintah di atas bisa langsung dipanggil tanpa `fm` (misal `.ls`, `.cd ..`).",
+                    "Reply media dengan `.getfile` / `.savefile [sub/]` untuk simpan ke `data/Doc`.",
+                ],
                 "Linux-Style File Manager",
             ));
         }
@@ -784,10 +852,28 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             }
         }
         "getfile" => {
+            let has_incoming_media =
+                ctx.msg.has_media || ctx.msg.quoted.as_ref().is_some_and(|q| q.has_media);
+            if has_incoming_media {
+                let first_exists_as_file = args
+                    .first()
+                    .map(|p| resolve_path(&cwd, &home, prev.as_deref(), p).is_file())
+                    .unwrap_or(false);
+                if args.is_empty() || !first_exists_as_file {
+                    return save_media_to_dest(
+                        ctx,
+                        &cwd,
+                        &home,
+                        prev.as_deref(),
+                        args.first().map(String::as_str),
+                    );
+                }
+            }
+
             let Some(p) = args.first() else {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}getfile Cargo.toml`",
-                    ctx.prefix
+                    "Contoh: `{}getfile laporan.pdf` atau reply media dengan `{}getfile [sub/nama]`",
+                    ctx.prefix, ctx.prefix
                 )));
             };
             let target = resolve_path(&cwd, &home, prev.as_deref(), p);
@@ -813,26 +899,13 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                 }
             }
         }
-        "savefile" => {
-            let dest = args
-                .first()
-                .map(|p| resolve_path(&cwd, &home, prev.as_deref(), p))
-                .unwrap_or_else(|| cwd.clone());
-            let _ = ctx.react("⏳");
-            match ctx.actions.save_quoted_media(&dest.to_string_lossy()) {
-                Ok((saved_path, bytes)) => {
-                    let _ = ctx.react("✅");
-                    ctx.reply(messages::ok(&format!(
-                        "Media disimpan ({}) ke `{saved_path}`",
-                        fmt_size(bytes as u64)
-                    )))
-                }
-                Err(err) => {
-                    let _ = ctx.react("❌");
-                    ctx.reply(messages::error(&format!("Gagal menyimpan media: {err}")))
-                }
-            }
-        }
+        "savefile" => save_media_to_dest(
+            ctx,
+            &cwd,
+            &home,
+            prev.as_deref(),
+            args.first().map(String::as_str),
+        ),
         other => ctx.reply(messages::warn(&format!(
             "Sub-perintah `{other}` tidak dikenal. Ketik `{}fm` untuk melihat daftar perintah.",
             ctx.prefix
@@ -867,5 +940,21 @@ mod tests {
         assert_eq!(fmt_size(500), "500 B");
         assert_eq!(fmt_size(2048), "2.0 KB");
         assert_eq!(fmt_size(5 * 1024 * 1024), "5.00 MB");
+    }
+
+    #[test]
+    fn doc_base_defaults_to_data_doc_and_preserves_subfolder_hint() {
+        let base = default_doc_base(Path::new("/root/celrs"));
+        assert_eq!(base, Path::new("/root/celrs/data/Doc"));
+
+        let saved_dir = resolve_save_dest(&base, &base, None, Some("materi/"));
+        assert!(saved_dir.ends_with(std::path::MAIN_SEPARATOR));
+        assert!(saved_dir.contains("materi"));
+
+        // Still allows navigating out of data/Doc via .. or absolute paths
+        assert_eq!(
+            resolve_path(&base, &base, None, "../.."),
+            Path::new("/root/celrs")
+        );
     }
 }

@@ -143,6 +143,19 @@ impl BotActions for WaBotActions {
         self.state.set_mode(mode)
     }
 
+    fn prefix_config(&self) -> (Vec<String>, bool) {
+        self.state
+            .effective_prefixes(&self.cfg.prefixes, self.cfg.no_prefix)
+    }
+
+    fn set_prefix_config(
+        &self,
+        prefixes: Option<Vec<String>>,
+        no_prefix: Option<bool>,
+    ) -> BotResult<()> {
+        self.state.set_prefix_config(prefixes, no_prefix)
+    }
+
     fn request_restart(&self) {
         self.restart_signal.notify_one();
     }
@@ -173,10 +186,13 @@ impl BotActions for WaBotActions {
             .map(|m| m.len());
         let (_, spyrvo_global, spyrvo_list) = self.state.spyrvo_status("");
         let def = self.defense.snapshot(self.state.defense_config());
+        let (_, no_prefix) = self
+            .state
+            .effective_prefixes(&self.cfg.prefixes, self.cfg.no_prefix);
         RuntimeSnapshot {
             wa_db_bytes,
             lang: self.cfg.lang.code(),
-            no_prefix: self.cfg.no_prefix,
+            no_prefix,
             typo_suggest: self.cfg.typo_suggest,
             anti_call: self.cfg.anti_call,
             auto_read: self.cfg.auto_read,
@@ -371,7 +387,9 @@ impl BotActions for WaBotActions {
     fn save_quoted_media(&self, dest_path: &str) -> BotResult<(String, usize)> {
         let media = self.block_on(media_ops::download_target_media(&self.msg_ctx))?;
         let raw_dest = std::path::PathBuf::from(dest_path);
-        let target = if raw_dest.is_dir() {
+        let dir_hint = dest_path.ends_with('/') || dest_path.ends_with('\\');
+        let target = if raw_dest.is_dir() || dir_hint {
+            std::fs::create_dir_all(&raw_dest)?;
             raw_dest.join(&media.filename)
         } else {
             if let Some(parent) = raw_dest.parent()

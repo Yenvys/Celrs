@@ -55,14 +55,8 @@ impl BotConfig {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let prefixes: Vec<String> = env::var("PREFIXES")
-            .unwrap_or_else(|_| ". /".to_owned())
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if prefixes.is_empty() {
-            return Err(BotError::Config("PREFIXES tidak boleh kosong".to_owned()));
-        }
+        let env_prefixes = env::var("PREFIXES").ok();
+        let (prefixes, force_no_prefix) = parse_prefixes_env(env_prefixes.as_deref());
 
         let default_mode = match env::var("BOT_MODE") {
             Ok(v) if !v.trim().is_empty() => BotMode::from_str(&v).map_err(BotError::Config)?,
@@ -74,7 +68,7 @@ impl BotConfig {
             _ => Lang::Id,
         };
 
-        let no_prefix = env_bool("NO_PREFIX", false);
+        let no_prefix = force_no_prefix || env_bool("NO_PREFIX", false);
         let typo_suggest = env_bool("TYPO_SUGGEST", true);
         let anti_call = env_bool("ANTICALL", true);
         let auto_read = env_bool("AUTOREAD", false);
@@ -134,6 +128,27 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
+fn parse_prefixes_env(raw: Option<&str>) -> (Vec<String>, bool) {
+    let Some(val) = raw else {
+        return (vec![".".to_owned(), "/".to_owned()], false);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "null" | "noprefix" | "no-prefix" | "tanpa" | "-"
+        )
+    {
+        return (Vec::new(), true);
+    }
+    let list: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
+    if list.is_empty() {
+        (Vec::new(), true)
+    } else {
+        (list, false)
+    }
+}
+
 fn env_bool(key: &str, default: bool) -> bool {
     match env::var(key) {
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -142,5 +157,24 @@ fn env_bool(key: &str, default: bool) -> bool {
             _ => default,
         },
         Err(_) => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_prefixes_env;
+
+    #[test]
+    fn parses_none_and_custom_prefixes_cleanly() {
+        assert_eq!(parse_prefixes_env(Some("none")), (Vec::<String>::new(), true));
+        assert_eq!(parse_prefixes_env(Some("")), (Vec::<String>::new(), true));
+        assert_eq!(
+            parse_prefixes_env(Some(". !")),
+            (vec![".".to_owned(), "!".to_owned()], false)
+        );
+        assert_eq!(
+            parse_prefixes_env(None),
+            (vec![".".to_owned(), "/".to_owned()], false)
+        );
     }
 }

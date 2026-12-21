@@ -20,6 +20,10 @@ pub struct PersistedState {
     pub spyrvo_chats: HashSet<String>,
     #[serde(default)]
     pub defense: DefenseConfig,
+    #[serde(default)]
+    pub prefixes: Option<Vec<String>>,
+    #[serde(default)]
+    pub no_prefix: Option<bool>,
 }
 
 impl Default for PersistedState {
@@ -30,6 +34,8 @@ impl Default for PersistedState {
             spyrvo_global: false,
             spyrvo_chats: HashSet::new(),
             defense: DefenseConfig::default(),
+            prefixes: None,
+            no_prefix: None,
         }
     }
 }
@@ -126,6 +132,31 @@ impl RuntimeState {
         self.update_and_save(|s| s.defense = next)
     }
 
+    pub fn effective_prefixes(
+        &self,
+        cfg_prefixes: &[String],
+        cfg_no_prefix: bool,
+    ) -> (Vec<String>, bool) {
+        let Ok(g) = self.inner.read() else {
+            return (cfg_prefixes.to_vec(), cfg_no_prefix);
+        };
+        (
+            g.prefixes.clone().unwrap_or_else(|| cfg_prefixes.to_vec()),
+            g.no_prefix.unwrap_or(cfg_no_prefix),
+        )
+    }
+
+    pub fn set_prefix_config(
+        &self,
+        prefixes: Option<Vec<String>>,
+        no_prefix: Option<bool>,
+    ) -> BotResult<()> {
+        self.update_and_save(|s| {
+            s.prefixes = prefixes;
+            s.no_prefix = no_prefix;
+        })
+    }
+
     pub fn is_plugin_disabled(&self, name: &str) -> bool {
         self.inner
             .read()
@@ -172,6 +203,13 @@ mod tests {
         let reloaded = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
         let (chat, global, list) = reloaded.spyrvo_status("123@g.us");
         assert!(chat && global && list == vec!["123@g.us".to_owned()]);
+
+        reloaded.set_prefix_config(Some(Vec::new()), Some(true)).unwrap();
+        let reloaded2 = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
+        assert_eq!(
+            reloaded2.effective_prefixes(&[".".to_owned()], false),
+            (Vec::<String>::new(), true)
+        );
         let _ = fs::remove_file(&path);
     }
 }
