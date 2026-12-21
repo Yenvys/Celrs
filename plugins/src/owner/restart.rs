@@ -19,10 +19,32 @@ enum RestartAction {
     },
 }
 
+fn find_repo_root() -> Option<PathBuf> {
+    let mut seeds = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        seeds.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        seeds.push(dir.to_path_buf());
+    }
+    for seed in seeds {
+        let mut cur = Some(seed.as_path());
+        while let Some(dir) = cur {
+            if dir.join(".git").exists() {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
 fn parse_restart_args(raw: &str) -> RestartAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return if Path::new(".git").exists() {
+        return if find_repo_root().is_some() {
             RestartAction::Update {
                 pull: true,
                 force_pull: false,
@@ -80,12 +102,20 @@ fn parse_restart_args(raw: &str) -> RestartAction {
 }
 
 fn find_cargo_bin() -> (PathBuf, Option<PathBuf>) {
+    let exe = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let cargo_dir = PathBuf::from(home).join(".cargo").join("bin");
-        let exe = if cfg!(windows) { "cargo.exe" } else { "cargo" };
         let candidate = cargo_dir.join(exe);
         if candidate.is_file() {
             return (candidate, Some(cargo_dir));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let fallback_dir = PathBuf::from("/root/.cargo/bin");
+        let candidate = fallback_dir.join("cargo");
+        if candidate.is_file() {
+            return (candidate, Some(fallback_dir));
         }
     }
     (PathBuf::from("cargo"), None)
@@ -94,11 +124,19 @@ fn find_cargo_bin() -> (PathBuf, Option<PathBuf>) {
 fn run_step(
     bin: &Path,
     args: &[&str],
+    workdir: Option<&Path>,
     extra_path: Option<&Path>,
     timeout: Duration,
 ) -> Result<String, String> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
+    if let Some(dir) = workdir {
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    if std::env::var_os("HOME").is_none() {
+        cmd.env("HOME", "/root");
+    }
     if let Some(dir) = extra_path {
         let cur = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![dir.to_path_buf()];
@@ -128,9 +166,15 @@ fn run_step(
     Ok(if out_s.is_empty() { err_s } else { out_s })
 }
 
-fn git_short_head() -> String {
-    run_step(Path::new("git"), &["rev-parse", "--short", "HEAD"], None, GIT_TIMEOUT)
-        .unwrap_or_else(|_| "unknown".to_owned())
+fn git_short_head(workdir: Option<&Path>) -> String {
+    run_step(
+        Path::new("git"),
+        &["rev-parse", "--short", "HEAD"],
+        workdir,
+        None,
+        GIT_TIMEOUT,
+    )
+    .unwrap_or_else(|_| "unknown".to_owned())
 }
 
 fn is_release_running() -> bool {
@@ -174,7 +218,9 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
             build,
         } => {
             let _ = ctx.react("⏳");
-            let before = git_short_head();
+            let root = find_repo_root();
+            let root_ref = root.as_deref();
+            let before = git_short_head(root_ref);
             let mut summary = vec!["♯ *UPDATE & RESTART*".to_owned()];
             let mut changed = false;
 
@@ -183,20 +229,41 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                     let branch = run_step(
                         Path::new("git"),
                         &["rev-parse", "--abbrev-ref", "HEAD"],
+                        root_ref,
                         None,
                         GIT_TIMEOUT,
                     )
                     .unwrap_or_else(|_| "main".to_owned());
                     let target = format!("origin/{branch}");
-                    run_step(Path::new("git"), &["fetch", "origin", &branch], None, GIT_TIMEOUT)
-                        .and_then(|_| run_step(Path::new("git"), &["reset", "--hard", &target], None, GIT_TIMEOUT))
+                    run_step(
+                        Path::new("git"),
+                        &["fetch", "origin", &branch],
+                        root_ref,
+                        None,
+                        GIT_TIMEOUT,
+                    )
+                    .and_then(|_| {
+                        run_step(
+                            Path::new("git"),
+                            &["reset", "--hard", &target],
+                            root_ref,
+                            None,
+                            GIT_TIMEOUT,
+                        )
+                    })
                 } else {
-                    run_step(Path::new("git"), &["pull", "--ff-only"], None, GIT_TIMEOUT)
+                    run_step(
+                        Path::new("git"),
+                        &["pull", "--ff-only"],
+                        root_ref,
+                        None,
+                        GIT_TIMEOUT,
+                    )
                 };
 
                 match pull_res {
                     Ok(msg) => {
-                        let after = git_short_head();
+                        let after = git_short_head(root_ref);
                         changed = before != after;
                         let first_line = msg.lines().last().unwrap_or("ok");
                         summary.push(format!("> *Git:* `{before}` -> `{after}` ({first_line})"));
@@ -224,7 +291,13 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                     vec!["build", "--bin", "cel-bot"]
                 };
 
-                match run_step(&cargo_bin, &build_args, cargo_dir.as_deref(), BUILD_TIMEOUT) {
+                match run_step(
+                    &cargo_bin,
+                    &build_args,
+                    root_ref,
+                    cargo_dir.as_deref(),
+                    BUILD_TIMEOUT,
+                ) {
                     Ok(_) => {
                         let secs = t0.elapsed().as_secs();
                         summary.push(format!("> *Build:* `{profile}` selesai dalam {secs}s"));
@@ -264,7 +337,7 @@ mod tests {
     fn parses_restart_modes_accurately() {
         assert_eq!(
             parse_restart_args(""),
-            if Path::new(".git").exists() {
+            if find_repo_root().is_some() {
                 RestartAction::Update {
                     pull: true,
                     force_pull: false,
