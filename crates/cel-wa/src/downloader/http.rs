@@ -1,0 +1,373 @@
+//! Shared ureq HTTP client, percent-encoding, and HTML/JSON scraping utilities.
+
+use cel_plugin_api::{BotError, BotResult};
+use std::sync::OnceLock;
+use std::time::Duration;
+use ureq::Agent;
+use ureq::config::Config;
+
+pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+pub const MAX_MEDIA_BYTES: u64 = 85 * 1024 * 1024;
+const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+
+static AGENT: OnceLock<Agent> = OnceLock::new();
+
+pub fn agent() -> &'static Agent {
+    AGENT.get_or_init(|| {
+        Config::builder()
+            .input_buffer_size(16 * 1024)
+            .output_buffer_size(16 * 1024)
+            .max_idle_connections(4)
+            .max_idle_connections_per_host(2)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(45)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    })
+}
+
+pub struct TextResponse {
+    pub status: u16,
+    pub final_url: String,
+    pub set_cookies: Vec<String>,
+    pub body: String,
+}
+
+fn collect_cookies(headers: &ureq::http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|raw| raw.split(';').next())
+        .map(str::trim)
+        .filter(|kv| kv.contains('='))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+pub fn get_text(url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> {
+    let mut req = agent().get(url).header("User-Agent", DEFAULT_UA);
+    for &(k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .call()
+        .map_err(|e| BotError::Download(format!("HTTP GET gagal ({url}): {e}")))?;
+    let status = resp.status().as_u16();
+    let final_url = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(url)
+        .to_owned();
+    let set_cookies = collect_cookies(resp.headers());
+    let bytes = resp
+        .into_body()
+        .into_with_config()
+        .limit(MAX_TEXT_BYTES)
+        .read_to_vec()
+        .map_err(|e| BotError::Download(format!("baca respons gagal: {e}")))?;
+    Ok(TextResponse {
+        status,
+        final_url,
+        set_cookies,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+pub fn resolve_redirect_url(url: &str) -> String {
+    let resp = agent()
+        .get(url)
+        .config()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .header("User-Agent", DEFAULT_UA)
+        .call();
+    if let Ok(r) = resp
+        && let Some(loc) = r.headers().get("location").and_then(|v| v.to_str().ok())
+        && loc.starts_with("http")
+    {
+        return loc.to_owned();
+    }
+    url.to_owned()
+}
+
+pub fn get_bytes(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> BotResult<Vec<u8>> {
+    let mut req = agent().get(url).header("User-Agent", DEFAULT_UA);
+    for &(k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .call()
+        .map_err(|e| BotError::Download(format!("unduh media gagal: {e}")))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(BotError::Download(format!("HTTP {status} saat mengunduh media")));
+    }
+    resp.into_body()
+        .into_with_config()
+        .limit(max_bytes)
+        .read_to_vec()
+        .map_err(|e| BotError::Download(format!("unduh media melebihi batas / gagal: {e}")))
+}
+
+pub fn post_json(
+    url: &str,
+    payload: &serde_json::Value,
+    headers: &[(&str, &str)],
+) -> BotResult<TextResponse> {
+    let body = serde_json::to_string(payload)?;
+    post_raw(url, "application/json", body.as_bytes(), headers)
+}
+
+pub fn post_form(
+    url: &str,
+    pairs: &[(&str, &str)],
+    headers: &[(&str, &str)],
+) -> BotResult<TextResponse> {
+    let encoded: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect();
+    post_raw(
+        url,
+        "application/x-www-form-urlencoded; charset=UTF-8",
+        encoded.join("&").as_bytes(),
+        headers,
+    )
+}
+
+pub fn post_raw(
+    url: &str,
+    content_type: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> BotResult<TextResponse> {
+    let mut req = agent()
+        .post(url)
+        .header("User-Agent", DEFAULT_UA)
+        .header("Content-Type", content_type);
+    for &(k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .send(body)
+        .map_err(|e| BotError::Download(format!("HTTP POST gagal ({url}): {e}")))?;
+    let status = resp.status().as_u16();
+    let set_cookies = collect_cookies(resp.headers());
+    let bytes = resp
+        .into_body()
+        .into_with_config()
+        .limit(MAX_TEXT_BYTES)
+        .read_to_vec()
+        .map_err(|e| BotError::Download(format!("baca respons POST gagal: {e}")))?;
+    Ok(TextResponse {
+        status,
+        final_url: url.to_owned(),
+        set_cookies,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+pub enum MultipartValue<'a> {
+    Text(&'a str),
+    File {
+        filename: &'a str,
+        mime: &'a str,
+        bytes: &'a [u8],
+    },
+}
+
+pub fn post_multipart(
+    url: &str,
+    parts: &[(&str, MultipartValue<'_>)],
+    headers: &[(&str, &str)],
+    max_resp_bytes: u64,
+) -> BotResult<(u16, Vec<u8>)> {
+    let boundary = format!("----CelBoundary{:x}", std::process::id());
+    let mut body = Vec::with_capacity(4096);
+    for (name, val) in parts {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        match val {
+            MultipartValue::Text(txt) => {
+                body.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{txt}\r\n")
+                        .as_bytes(),
+                );
+            }
+            MultipartValue::File {
+                filename,
+                mime,
+                bytes,
+            } => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n\
+                         Content-Type: {mime}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                body.extend_from_slice(bytes);
+                body.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let ctype = format!("multipart/form-data; boundary={boundary}");
+    let mut req = agent()
+        .post(url)
+        .header("User-Agent", DEFAULT_UA)
+        .header("Content-Type", &ctype);
+    for &(k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .send(&body[..])
+        .map_err(|e| BotError::Download(format!("multipart POST gagal ({url}): {e}")))?;
+    let status = resp.status().as_u16();
+    let bytes = resp
+        .into_body()
+        .into_with_config()
+        .limit(max_resp_bytes)
+        .read_to_vec()
+        .map_err(|e| BotError::Download(format!("baca respons multipart gagal: {e}")))?;
+    Ok((status, bytes))
+}
+
+pub fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape_html_and_json_url(out.split_whitespace().collect::<Vec<_>>().join(" ").trim())
+}
+
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn unescape_html_and_json_url(raw: &str) -> String {
+    raw.replace("\\u0026", "&")
+        .replace("\\u002F", "/")
+        .replace("\\/", "/")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Extracts balanced `{...}` JSON text starting from `needle` (first `{` at or after `needle`).
+pub fn extract_json_object_after<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
+    let start_idx = text.find(needle)?;
+    let rest = &text[start_idx..];
+    let brace_rel = rest.find('{')?;
+    let json_slice = &rest[brace_rel..];
+
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in json_slice.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&json_slice[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn extract_meta_content(html: &str, key: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let key_l = key.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(pos) = lower[search_from..].find("<meta") {
+        let abs = search_from + pos;
+        let end = lower[abs..].find('>')? + abs;
+        let tag = &html[abs..=end];
+        let tag_l = &lower[abs..=end];
+        let matched = tag_l.contains(&format!("property=\"{key_l}\""))
+            || tag_l.contains(&format!("property='{key_l}'"))
+            || tag_l.contains(&format!("name=\"{key_l}\""))
+            || tag_l.contains(&format!("name='{key_l}'"));
+        if matched
+            && let Some(val) = extract_attr(tag, "content")
+        {
+            return Some(unescape_html_and_json_url(&val));
+        }
+        search_from = end + 1;
+    }
+    None
+}
+
+pub fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    for quote in ['"', '\''] {
+        let pat = format!("{attr}={quote}");
+        if let Some(i) = lower.find(&pat) {
+            let val_start = i + pat.len();
+            if let Some(end) = tag[val_start..].find(quote) {
+                return Some(tag[val_start..val_start + end].to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_object_extractor_handles_nested_strings() {
+        let src = r#"window.__DATA__ = {"ok":true,"nested":{"txt":"} fake brace"},"n":1}; rest()"#;
+        let got = extract_json_object_after(src, "window.__DATA__").unwrap();
+        let v: serde_json::Value = serde_json::from_str(got).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["nested"]["txt"], "} fake brace");
+    }
+
+    #[test]
+    fn meta_extractor_reads_og_video() {
+        let html = r#"<html><head><meta property="og:video" content="https://cdn.example.com/v.mp4?a=1&amp;b=2"></head></html>"#;
+        assert_eq!(
+            extract_meta_content(html, "og:video").as_deref(),
+            Some("https://cdn.example.com/v.mp4?a=1&b=2")
+        );
+    }
+}

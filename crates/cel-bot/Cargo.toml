@@ -1,0 +1,23 @@
+[package]
+name = "cel-bot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cel-bot"
+path = "src/main.rs"
+
+[dependencies]
+cel-core.workspace = true
+cel-store.workspace = true
+cel-plugin-api.workspace = true
+cel-wa.workspace = true
+cel-plugins.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.7", features = ["override_allocator_on_supported_platforms"] }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }

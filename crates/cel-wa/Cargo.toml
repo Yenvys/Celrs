@@ -1,0 +1,29 @@
+[package]
+name = "cel-wa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-types.workspace = true
+cel-core.workspace = true
+cel-store.workspace = true
+cel-plugin-api.workspace = true
+cel-router.workspace = true
+diesel = { version = "2.4.0", default-features = false, features = ["sqlite"] }
+rand = "0.10"
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ureq = "3"
+whatsapp-rust = { version = "0.8", default-features = false, features = [
+    "sqlite-storage-bundled",
+    "tokio-transport",
+    "tokio-native",
+    "ureq-client",
+    "signal",
+    "tracing",
+] }
+wacore = { version = "0.8", default-features = false }
+waproto = { version = "0.8" }

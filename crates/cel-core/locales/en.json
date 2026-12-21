@@ -1,0 +1,13 @@
+{
+  "deny.owner_only": "This command is restricted to the bot Owner.",
+  "deny.group_only": "This command can only be used inside a group.",
+  "deny.private_only": "This command can only be used in private chat.",
+  "deny.group_admin_only": "You must be a group Admin first.",
+  "deny.bot_admin_only": "The bot must be a group Admin first.",
+  "deny.mode_restricted": "Bot is currently in `{mode}` mode.",
+  "deny.plugin_disabled": "This feature is currently disabled.",
+  "deny.cooldown": "Please wait *{secs}s* before using this command again.",
+  "label.ok": "Success",
+  "label.warn": "Warning",
+  "label.error": "Failed"
+}

@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "plugins"]
+default-members = ["crates/*", "plugins"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+dotenvy = "0.15"
+linkme = "0.3"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+
+cel-types = { path = "crates/cel-types" }
+cel-core = { path = "crates/cel-core" }
+cel-store = { path = "crates/cel-store" }
+cel-plugin-macros = { path = "crates/cel-plugin-macros" }
+cel-plugin-api = { path = "crates/cel-plugin-api" }
+cel-router = { path = "crates/cel-router" }
+cel-wa = { path = "crates/cel-wa" }
+cel-plugins = { path = "plugins" }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "unwind"
+
+[patch.crates-io]
+wacore = { path = "vendor/wacore" }
+waproto = { path = "vendor/waproto" }
+whatsapp-rust = { path = "vendor/whatsapp-rust" }
+whatsapp-rust-sqlite-storage = { path = "vendor/wa-sqlite-storage" }

@@ -1,0 +1,21 @@
+#![recursion_limit = "512"]
+
+pub mod actions;
+pub mod ban;
+pub mod convertio;
+pub mod dedup;
+pub mod defender;
+pub mod downloader;
+pub mod identity;
+pub mod media_ops;
+pub mod retry_quarantine;
+pub mod roster;
+pub mod runner;
+pub mod search;
+pub mod serializer;
+pub mod session_cleanup;
+pub mod sticker;
+pub mod throttle;
+pub mod view_once;
+
+pub use runner::run_bot;

@@ -1,0 +1,146 @@
+use crate::i18n::Lang;
+use cel_types::{BotError, BotMode, BotResult};
+use std::collections::HashSet;
+use std::env;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginMethod {
+    Pairing {
+        phone_number: String,
+        custom_code: Option<String>,
+    },
+    Qr,
+}
+
+#[derive(Debug, Clone)]
+pub struct BotConfig {
+    pub bot_name: String,
+    pub owners: HashSet<String>,
+    pub prefixes: Vec<String>,
+    pub default_mode: BotMode,
+    pub lang: Lang,
+    pub no_prefix: bool,
+    pub typo_suggest: bool,
+    pub anti_call: bool,
+    pub auto_read: bool,
+    pub login: LoginMethod,
+    pub data_dir: PathBuf,
+    pub wa_db_path: PathBuf,
+    pub state_path: PathBuf,
+}
+
+pub fn normalize_digits(raw: &str) -> String {
+    raw.split('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect()
+}
+
+impl BotConfig {
+    pub fn load() -> BotResult<Self> {
+        let _ = dotenvy::dotenv();
+
+        let bot_name = env_or("BOT_NAME", "CelRust");
+        let owners = env::var("OWNER_NUMBERS")
+            .unwrap_or_default()
+            .split(',')
+            .map(normalize_digits)
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let prefixes: Vec<String> = env::var("PREFIXES")
+            .unwrap_or_else(|_| ". /".to_owned())
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if prefixes.is_empty() {
+            return Err(BotError::Config("PREFIXES tidak boleh kosong".to_owned()));
+        }
+
+        let default_mode = match env::var("BOT_MODE") {
+            Ok(v) if !v.trim().is_empty() => BotMode::from_str(&v).map_err(BotError::Config)?,
+            _ => BotMode::SelfOnly,
+        };
+
+        let lang = match env::var("BOT_LANG") {
+            Ok(v) if !v.trim().is_empty() => Lang::from_str(&v).map_err(BotError::Config)?,
+            _ => Lang::Id,
+        };
+
+        let no_prefix = env_bool("NO_PREFIX", false);
+        let typo_suggest = env_bool("TYPO_SUGGEST", true);
+        let anti_call = env_bool("ANTICALL", true);
+        let auto_read = env_bool("AUTOREAD", false);
+
+        let login_method = env_or("LOGIN_METHOD", "qr").to_ascii_lowercase();
+        let login = match login_method.as_str() {
+            "pairing" | "pair" | "code" => {
+                let phone_number = normalize_digits(&env::var("PAIRING_NUMBER").unwrap_or_default());
+                if phone_number.is_empty() {
+                    return Err(BotError::Config(
+                        "PAIRING_NUMBER wajib diisi saat LOGIN_METHOD=pairing".to_owned(),
+                    ));
+                }
+                let custom_code = env::var("PAIRING_CODE")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty());
+                LoginMethod::Pairing {
+                    phone_number,
+                    custom_code,
+                }
+            }
+            _ => LoginMethod::Qr,
+        };
+
+        let data_dir = PathBuf::from(env_or("DATA_DIR", "./data"));
+        let wa_db_path = PathBuf::from(env::var("WA_DB_PATH").unwrap_or_else(|_| {
+            data_dir.join("wa.db").to_string_lossy().into_owned()
+        }));
+        let state_path = PathBuf::from(env::var("STATE_PATH").unwrap_or_else(|_| {
+            data_dir.join("state.json").to_string_lossy().into_owned()
+        }));
+
+        Ok(Self {
+            bot_name,
+            owners,
+            prefixes,
+            default_mode,
+            lang,
+            no_prefix,
+            typo_suggest,
+            anti_call,
+            auto_read,
+            login,
+            data_dir,
+            wa_db_path,
+            state_path,
+        })
+    }
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}

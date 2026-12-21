@@ -1,0 +1,154 @@
+use cel_types::{
+    BotMode, BotResult, DefenseConfig, DefenseStatus, DownloadTarget, IncomingMessage, PluginMeta,
+    SearchResultItem,
+};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeSnapshot {
+    pub wa_db_bytes: Option<u64>,
+    pub lang: &'static str,
+    pub no_prefix: bool,
+    pub typo_suggest: bool,
+    pub anti_call: bool,
+    pub auto_read: bool,
+    pub spyrvo_global: bool,
+    pub spyrvo_chats: usize,
+    pub defense_active: bool,
+    pub defense_blocked: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SpyRvoStatus {
+    pub chat_enabled: bool,
+    pub global_enabled: bool,
+    pub active_chats: Vec<String>,
+}
+
+pub trait BotActions: Send + Sync {
+    fn send_text(&self, chat_jid: &str, text: &str) -> BotResult<()>;
+    fn reply_text(&self, text: &str) -> BotResult<()>;
+    fn react(&self, emoji: &str) -> BotResult<()>;
+    fn bot_name(&self) -> &str;
+    fn current_mode(&self) -> BotMode;
+    fn set_mode(&self, mode: BotMode) -> BotResult<()>;
+    fn request_restart(&self);
+    fn uptime_secs(&self) -> u64;
+    fn rss_kb(&self) -> Option<u64> {
+        None
+    }
+    fn ping_wa_ms(&self) -> BotResult<f64> {
+        Err(cel_types::BotError::WhatsApp(
+            "ping WhatsApp tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn runtime_snapshot(&self) -> RuntimeSnapshot {
+        RuntimeSnapshot::default()
+    }
+    fn clean_sessions(&self) -> BotResult<u64> {
+        Err(cel_types::BotError::Store(
+            "pembersihan sesi tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn revoke_quoted(&self) -> BotResult<()> {
+        Err(cel_types::BotError::WhatsApp(
+            "revoke tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn extract_view_once(&self) -> BotResult<()> {
+        Err(cel_types::BotError::WhatsApp(
+            "ekstrak view-once tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn spyrvo_status(&self, _chat_jid: &str) -> SpyRvoStatus {
+        SpyRvoStatus::default()
+    }
+    fn set_spyrvo_chat(&self, _chat_jid: &str, _enabled: bool) -> BotResult<()> {
+        Err(cel_types::BotError::Store(
+            "pengaturan spyrvo tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn set_spyrvo_global(&self, _enabled: bool) -> BotResult<()> {
+        Err(cel_types::BotError::Store(
+            "pengaturan spyrvo tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn defense_status(&self) -> DefenseStatus {
+        DefenseStatus::default()
+    }
+    fn set_defense_config(&self, _next: DefenseConfig) -> BotResult<()> {
+        Err(cel_types::BotError::Store(
+            "pengaturan defender tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn download_and_send(&self, _target: DownloadTarget) -> BotResult<()> {
+        Err(cel_types::BotError::Download(
+            "downloader tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn convert_media(&self, _format: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "konversi media tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn upscale_image(&self, _scale: u8) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "upscale gambar tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn make_sticker(&self, _opts: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "pembuatan stiker tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn make_sticker_audio(&self, _args: &str) -> BotResult<Option<String>> {
+        Err(cel_types::BotError::PluginExec(
+            "stiker audio tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn make_quote_chat(&self, _text: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "quote chat stiker tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn make_sticker_meme(&self, _text: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "stiker meme tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn send_local_file(&self, _path: &str, _caption: Option<&str>) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "pengiriman file lokal tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn save_quoted_media(&self, _dest_path: &str) -> BotResult<(String, usize)> {
+        Err(cel_types::BotError::PluginExec(
+            "penyimpanan media ke host tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn google_search(&self, _query: &str, _news_only: bool) -> BotResult<Vec<SearchResultItem>> {
+        Err(cel_types::BotError::PluginExec(
+            "pencarian web tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+}
+
+pub struct PluginContext {
+    pub msg: IncomingMessage,
+    pub prefix: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub query: String,
+    pub plugins: Vec<PluginMeta>,
+    pub actions: Arc<dyn BotActions>,
+}
+
+impl PluginContext {
+    pub fn reply(&self, text: impl AsRef<str>) -> BotResult<()> {
+        self.actions.reply_text(text.as_ref())
+    }
+
+    pub fn react(&self, emoji: impl AsRef<str>) -> BotResult<()> {
+        self.actions.react(emoji.as_ref())
+    }
+}

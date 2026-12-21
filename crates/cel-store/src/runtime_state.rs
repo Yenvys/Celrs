@@ -1,0 +1,177 @@
+use cel_types::{BotMode, BotResult, DefenseConfig};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
+use std::time::Instant;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedState {
+    pub mode: BotMode,
+    #[serde(default)]
+    pub disabled_plugins: HashSet<String>,
+    #[serde(default)]
+    pub spyrvo_global: bool,
+    #[serde(default)]
+    pub spyrvo_chats: HashSet<String>,
+    #[serde(default)]
+    pub defense: DefenseConfig,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            mode: BotMode::SelfOnly,
+            disabled_plugins: HashSet::new(),
+            spyrvo_global: false,
+            spyrvo_chats: HashSet::new(),
+            defense: DefenseConfig::default(),
+        }
+    }
+}
+
+pub struct RuntimeState {
+    path: PathBuf,
+    started_at: Instant,
+    inner: RwLock<PersistedState>,
+}
+
+impl RuntimeState {
+    pub fn load_or_init(path: impl Into<PathBuf>, default_mode: BotMode) -> BotResult<Self> {
+        let path = path.into();
+        let persisted = if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            serde_json::from_str::<PersistedState>(&raw).unwrap_or_else(|err| {
+                tracing::warn!("state.json korup ({err}), reset ke default");
+                PersistedState {
+                    mode: default_mode,
+                    ..Default::default()
+                }
+            })
+        } else {
+            let initial = PersistedState {
+                mode: default_mode,
+                ..Default::default()
+            };
+            save_atomic(&path, &initial)?;
+            initial
+        };
+
+        Ok(Self {
+            path,
+            started_at: Instant::now(),
+            inner: RwLock::new(persisted),
+        })
+    }
+
+    pub fn mode(&self) -> BotMode {
+        self.inner.read().map(|g| g.mode).unwrap_or_default()
+    }
+
+    fn update_and_save(&self, mutate: impl FnOnce(&mut PersistedState)) -> BotResult<()> {
+        let snapshot = {
+            let mut guard = self.inner.write().expect("runtime state lock poisoned");
+            mutate(&mut guard);
+            guard.clone()
+        };
+        save_atomic(&self.path, &snapshot)
+    }
+
+    pub fn set_mode(&self, mode: BotMode) -> BotResult<()> {
+        self.update_and_save(|s| s.mode = mode)
+    }
+
+    pub fn is_spyrvo_enabled(&self, chat_jid: &str) -> bool {
+        self.inner
+            .read()
+            .map(|g| g.spyrvo_global || g.spyrvo_chats.contains(chat_jid))
+            .unwrap_or(false)
+    }
+
+    pub fn spyrvo_status(&self, chat_jid: &str) -> (bool, bool, Vec<String>) {
+        let Ok(guard) = self.inner.read() else {
+            return (false, false, Vec::new());
+        };
+        let mut list: Vec<String> = guard.spyrvo_chats.iter().cloned().collect();
+        list.sort();
+        (guard.spyrvo_chats.contains(chat_jid), guard.spyrvo_global, list)
+    }
+
+    pub fn set_spyrvo_chat(&self, chat_jid: &str, enabled: bool) -> BotResult<()> {
+        self.update_and_save(|s| {
+            if enabled {
+                s.spyrvo_chats.insert(chat_jid.to_owned());
+            } else {
+                s.spyrvo_chats.remove(chat_jid);
+            }
+        })
+    }
+
+    pub fn set_spyrvo_global(&self, enabled: bool) -> BotResult<()> {
+        self.update_and_save(|s| s.spyrvo_global = enabled)
+    }
+
+    pub fn defense_config(&self) -> DefenseConfig {
+        self.inner
+            .read()
+            .map(|g| g.defense.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn update_defense_config(&self, next: DefenseConfig) -> BotResult<()> {
+        self.update_and_save(|s| s.defense = next)
+    }
+
+    pub fn is_plugin_disabled(&self, name: &str) -> bool {
+        self.inner
+            .read()
+            .map(|g| g.disabled_plugins.contains(name))
+            .unwrap_or(false)
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+}
+
+fn save_atomic(path: &Path, state: &PersistedState) -> BotResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+    let json = serde_json::to_string_pretty(state)?;
+    fs::write(&tmp, json)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persists_spyrvo_chat_and_global_flags() {
+        let path = std::env::temp_dir().join(format!("cel-state-{}.json", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        {
+            let st = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
+            assert!(!st.is_spyrvo_enabled("123@g.us"));
+            st.set_spyrvo_chat("123@g.us", true).unwrap();
+            assert!(st.is_spyrvo_enabled("123@g.us"));
+            assert!(!st.is_spyrvo_enabled("999@g.us"));
+            st.set_spyrvo_global(true).unwrap();
+            assert!(st.is_spyrvo_enabled("999@g.us"));
+        }
+
+        let reloaded = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
+        let (chat, global, list) = reloaded.spyrvo_status("123@g.us");
+        assert!(chat && global && list == vec!["123@g.us".to_owned()]);
+        let _ = fs::remove_file(&path);
+    }
+}

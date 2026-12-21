@@ -1,0 +1,16 @@
+[package]
+name = "cel-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-types.workspace = true
+cel-core.workspace = true
+cel-store.workspace = true
+cel-plugin-api.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+linkme.workspace = true

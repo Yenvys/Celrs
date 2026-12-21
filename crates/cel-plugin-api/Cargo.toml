@@ -1,0 +1,11 @@
+[package]
+name = "cel-plugin-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cel-types.workspace = true
+cel-plugin-macros.workspace = true
+linkme.workspace = true
