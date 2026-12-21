@@ -22,7 +22,15 @@ enum RestartAction {
 fn parse_restart_args(raw: &str) -> RestartAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return RestartAction::Plain;
+        return if Path::new(".git").exists() {
+            RestartAction::Update {
+                pull: true,
+                force_pull: false,
+                build: true,
+            }
+        } else {
+            RestartAction::Plain
+        };
     }
 
     let tokens: Vec<String> = trimmed
@@ -34,15 +42,23 @@ fn parse_restart_args(raw: &str) -> RestartAction {
         return RestartAction::Help;
     }
 
-    let pull = tokens.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "pull" | "update" | "up" | "gh" | "get" | "git" | "-p" | "-u" | "--pull" | "--update"
-        )
-    });
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "fast" | "quick" | "only" | "nopull" | "--no-pull"))
+    {
+        return RestartAction::Plain;
+    }
+
     let force_pull = tokens
         .iter()
         .any(|t| matches!(t.as_str(), "force" | "-f" | "--force" | "hard"));
+    let pull = force_pull
+        || tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "pull" | "update" | "up" | "gh" | "get" | "git" | "-p" | "-u" | "--pull" | "--update"
+            )
+        });
     let no_build = tokens
         .iter()
         .any(|t| matches!(t.as_str(), "--no-build" | "nobuild"));
@@ -128,8 +144,8 @@ fn is_release_running() -> bool {
     name = "restart",
     aliases = ["restart", "reboot"],
     category = "owner",
-    usage = "[pull|update|build|help]",
-    description = "Restart bot, opsional tarik update dari GitHub & build ulang binary",
+    usage = "[fast|-f|build|help]",
+    description = "Auto git pull dari GitHub, build jika ada update, lalu restart bot",
     owner_only = true
 )]
 fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
@@ -142,15 +158,15 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
         }
         RestartAction::Help => ctx.reply(messages::format_usage(
             &ctx.prefix,
-            &format!("{} [pull|build]", ctx.command),
+            &format!("{} [fast|-f|build]", ctx.command),
             &[
                 &ctx.command,
-                &format!("{} pull (git pull dari GitHub, build jika ada update, lalu restart)", ctx.command),
-                &format!("{} pull -f (fetch + reset --hard origin lalu build & restart)", ctx.command),
-                &format!("{} build (compile ulang binary lalu restart)", ctx.command),
+                &format!("{} fast (restart cepat tanpa git pull)", ctx.command),
+                &format!("{} -f (fetch + reset --hard origin lalu build & restart)", ctx.command),
+                &format!("{} build (paksa compile ulang binary lalu restart)", ctx.command),
             ],
-            &["Jika `git pull` atau `cargo build` gagal, bot tidak restart agar sesi tetap aman."],
-            "Restart & Update Bot (GitHub)",
+            &["Secara default `.restart` otomatis menjalankan `git pull` dan rebuild jika ada commit baru."],
+            "Auto-Update & Restart Bot",
         )),
         RestartAction::Update {
             pull,
@@ -188,7 +204,10 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                     Err(err) => {
                         let _ = ctx.react("❌");
                         let short: String = err.chars().take(600).collect();
-                        return ctx.reply(messages::error(&format!("`git pull` gagal:\n{short}")));
+                        return ctx.reply(messages::error(&format!(
+                            "`git pull` gagal:\n{short}\n\nGunakan `{}{} fast` untuk restart tanpa pull.",
+                            ctx.prefix, ctx.command
+                        )));
                     }
                 }
             }
@@ -243,8 +262,28 @@ mod tests {
 
     #[test]
     fn parses_restart_modes_accurately() {
-        assert_eq!(parse_restart_args(""), RestartAction::Plain);
+        assert_eq!(
+            parse_restart_args(""),
+            if Path::new(".git").exists() {
+                RestartAction::Update {
+                    pull: true,
+                    force_pull: false,
+                    build: true,
+                }
+            } else {
+                RestartAction::Plain
+            }
+        );
+        assert_eq!(parse_restart_args("fast"), RestartAction::Plain);
         assert_eq!(parse_restart_args("help"), RestartAction::Help);
+        assert_eq!(
+            parse_restart_args("-f"),
+            RestartAction::Update {
+                pull: true,
+                force_pull: true,
+                build: true,
+            }
+        );
         assert_eq!(
             parse_restart_args("pull"),
             RestartAction::Update {
