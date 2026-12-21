@@ -91,10 +91,10 @@ impl RuntimeState {
         self.update_and_save(|s| s.mode = mode)
     }
 
-    pub fn is_spyrvo_enabled(&self, chat_jid: &str) -> bool {
+    pub fn is_spyrvo_enabled(&self, _chat_jid: &str) -> bool {
         self.inner
             .read()
-            .map(|g| g.spyrvo_global || g.spyrvo_chats.contains(chat_jid))
+            .map(|g| g.spyrvo_global)
             .unwrap_or(false)
     }
 
@@ -193,16 +193,17 @@ mod tests {
         {
             let st = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
             assert!(!st.is_spyrvo_enabled("123@g.us"));
-            st.set_spyrvo_chat("123@g.us", true).unwrap();
-            assert!(st.is_spyrvo_enabled("123@g.us"));
-            assert!(!st.is_spyrvo_enabled("999@g.us"));
+            assert!(!st.is_spyrvo_enabled("628111@s.whatsapp.net"));
             st.set_spyrvo_global(true).unwrap();
-            assert!(st.is_spyrvo_enabled("999@g.us"));
+            assert!(st.is_spyrvo_enabled("123@g.us"));
+            assert!(st.is_spyrvo_enabled("628111@s.whatsapp.net"));
+            st.set_spyrvo_global(false).unwrap();
+            assert!(!st.is_spyrvo_enabled("123@g.us"));
         }
 
         let reloaded = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
-        let (chat, global, list) = reloaded.spyrvo_status("123@g.us");
-        assert!(chat && global && list == vec!["123@g.us".to_owned()]);
+        let (_, global, _) = reloaded.spyrvo_status("123@g.us");
+        assert!(!global);
 
         reloaded.set_prefix_config(Some(Vec::new()), Some(true)).unwrap();
         let reloaded2 = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();

@@ -147,7 +147,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
          ♯ *Konfigurasi Aktif*\n\
          > *AntiCall:* `{}` | *AutoRead:* `{}`\n\
          > *TypoSuggest:* `{}` | *NoPrefix:* `{}`\n\
-         > *SpyRVO:* `{}` ({} chat) | *Defender:* `{}` ({} diblokir)\n\n\
+         > *SpyRVO:* `{}` | *Defender:* `{}` ({} diblokir)\n\n\
          ♯ *Sesi Chat*\n\
          > *Pengirim:* `{}` ({})\n\
          > *Lokasi:* {}\n\
@@ -169,8 +169,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         on_off(rt.auto_read),
         on_off(rt.typo_suggest),
         on_off(rt.no_prefix),
-        if rt.spyrvo_global { "GLOBAL" } else if rt.spyrvo_chats > 0 { "PER-CHAT" } else { "OFF" },
-        rt.spyrvo_chats,
+        on_off(rt.spyrvo_global),
         on_off(rt.defense_active),
         rt.defense_blocked,
         caller.sender_num,

@@ -3,7 +3,7 @@
 use crate::ban::BanState;
 use crate::identity;
 use crate::throttle::SendThrottle;
-use cel_core::{BotConfig, is_lid_like_jid, normalize_digits, redact_log};
+use cel_core::{BotConfig, normalize_digits, redact_log};
 use cel_plugin_api::{BotError, BotResult};
 use cel_store::RuntimeState;
 use std::time::Instant;
@@ -196,14 +196,6 @@ pub async fn capture_if_spyrvo(
         }
     }
     if owner_nums.is_empty() {
-        return;
-    }
-
-    // Avoid forwarding loops when an owner sends view-once in their own private chat.
-    let from_owner_dm = !ctx.info.source.is_group
-        && !is_lid_like_jid(&resolved_sender.jid)
-        && owner_nums.contains(&resolved_sender.num);
-    if from_owner_dm {
         return;
     }
 
