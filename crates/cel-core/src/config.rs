@@ -43,6 +43,15 @@ pub fn normalize_digits(raw: &str) -> String {
         .collect()
 }
 
+pub fn normalize_phone_digits(raw: &str) -> String {
+    let digits = normalize_digits(raw);
+    if digits.starts_with("08") && digits.len() >= 9 {
+        format!("62{}", &digits[1..])
+    } else {
+        digits
+    }
+}
+
 impl BotConfig {
     pub fn load() -> BotResult<Self> {
         let _ = dotenvy::dotenv();
@@ -51,7 +60,7 @@ impl BotConfig {
         let owners = env::var("OWNER_NUMBERS")
             .unwrap_or_default()
             .split(',')
-            .map(normalize_digits)
+            .map(normalize_phone_digits)
             .filter(|s| !s.is_empty())
             .collect();
 
@@ -76,7 +85,8 @@ impl BotConfig {
         let login_method = env_or("LOGIN_METHOD", "qr").to_ascii_lowercase();
         let login = match login_method.as_str() {
             "pairing" | "pair" | "code" => {
-                let phone_number = normalize_digits(&env::var("PAIRING_NUMBER").unwrap_or_default());
+                let phone_number =
+                    normalize_phone_digits(&env::var("PAIRING_NUMBER").unwrap_or_default());
                 if phone_number.is_empty() {
                     return Err(BotError::Config(
                         "PAIRING_NUMBER wajib diisi saat LOGIN_METHOD=pairing".to_owned(),
@@ -162,7 +172,16 @@ fn env_bool(key: &str, default: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_prefixes_env;
+    use super::{normalize_phone_digits, parse_prefixes_env};
+
+    #[test]
+    fn normalizes_indonesian_leading_zero_to_62() {
+        assert_eq!(normalize_phone_digits("0812-3456-7890"), "6281234567890");
+        assert_eq!(
+            normalize_phone_digits("+62 812 3456 7890@s.whatsapp.net"),
+            "6281234567890"
+        );
+    }
 
     #[test]
     fn parses_none_and_custom_prefixes_cleanly() {

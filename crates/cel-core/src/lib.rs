@@ -6,7 +6,7 @@ pub mod messages;
 pub mod redact;
 pub mod sysinfo;
 
-pub use config::{BotConfig, LoginMethod, normalize_digits};
+pub use config::{BotConfig, LoginMethod, normalize_digits, normalize_phone_digits};
 pub use i18n::Lang;
 pub use jid::{is_lid_converted, is_lid_like_jid};
 pub use logger::init_logging;

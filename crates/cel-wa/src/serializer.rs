@@ -62,27 +62,19 @@ async fn extract_quoted(ctx: &MessageContext) -> Option<QuotedMessage> {
     let resolved = identity::resolve_jid_str(&ctx.client, &raw_sender).await;
 
     let (body, is_view_once, has_media) = if let Some(q) = quoted_proto {
-        let base = q.get_base_message();
-        let vo = q.is_view_once()
-            || base
-                .image_message
-                .as_option()
-                .is_some_and(|m| m.view_once == Some(true))
-            || base
-                .video_message
-                .as_option()
-                .is_some_and(|m| m.view_once == Some(true))
-            || base
-                .audio_message
-                .as_option()
-                .is_some_and(|m| m.view_once == Some(true));
+        let vo = crate::view_once::is_view_once(q)
+            || crate::view_once::is_known_view_once(&id, Some(q));
         (
             extract_proto_text(q).unwrap_or_default(),
             vo,
             message_has_media(q),
         )
     } else {
-        (String::new(), false, false)
+        (
+            String::new(),
+            crate::view_once::is_known_view_once(&id, None),
+            false,
+        )
     };
 
     Some(QuotedMessage {

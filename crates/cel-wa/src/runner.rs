@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::store::traits::{Backend, DeviceStore, ProtocolStore};
-use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event};
+use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event, UnavailableType};
 
 const MAINTENANCE_INTERVAL_SECS: u64 = 600;
 const TC_RETENTION_SECS: i64 = 7 * 86_400;
@@ -146,6 +146,11 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
             async move {
                 match &*event {
                     Event::Connected(_) => {
+                        if client.pn().is_some() {
+                            client
+                                .set_client_profile(whatsapp_rust::ClientProfile::android("13"))
+                                .await;
+                        }
                         let self_num = client
                             .pn()
                             .map(|j| redact_log(&j.to_string()))
@@ -222,6 +227,20 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                             }
                         }
                     }
+                    Event::UndecryptableMessage(u) => {
+                        if u.is_unavailable && matches!(u.unavailable_type, UnavailableType::ViewOnce)
+                        {
+                            view_once::record_unavailable_view_once(u.info.id.as_str());
+                            let chat_label = crate::roster::format_chat_with_cached_subject(
+                                &u.info.source.chat.to_string(),
+                            );
+                            tracing::warn!(
+                                id = %u.info.id,
+                                chat = %chat_label,
+                                "server WA mengirim stub <unavailable type='view_once'> tanpa mediaKey"
+                            );
+                        }
+                    }
                     Event::LoggedOut(info) => {
                         let why = match info.reason {
                             ConnectFailureReason::LoggedOut => LogoutReason::DeviceUnpaired,
@@ -267,6 +286,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                         return;
                     }
 
+                    view_once::record_view_once_snapshot(&ctx);
                     view_once::capture_if_spyrvo(&ctx, &cfg, &state, &ban, &throttle).await;
 
                     if defender::is_backlog_message(
@@ -316,6 +336,12 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
         Ok(b) => b,
         Err(err) => return ShutdownReason::Fatal(format!("gagal inisialisasi Bot: {err}")),
     };
+
+    if bot.client().pn().is_some() {
+        bot.client()
+            .set_client_profile(whatsapp_rust::ClientProfile::android("13"))
+            .await;
+    }
 
     let handle = bot.spawn();
     let maint_task = spawn_maintenance(backend, db_str);

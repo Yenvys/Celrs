@@ -253,24 +253,11 @@ impl BotActions for WaBotActions {
     }
 
     fn extract_view_once(&self) -> BotResult<()> {
-        let ci = self
-            .msg_ctx
-            .message
-            .context_info()
-            .ok_or_else(|| BotError::WhatsApp("tidak ada pesan yang di-reply".to_owned()))?;
-        let quoted = ci
-            .quoted_message
-            .as_option()
-            .ok_or_else(|| BotError::WhatsApp("isi pesan yang di-reply tidak tersedia".to_owned()))?;
-
-        let quote_ctx = Some(Box::new(self.msg_ctx.build_quote_context()));
-        let rebuilt = self.block_on(view_once::rebuild_without_view_once(
-            &self.msg_ctx.client,
-            quoted,
-            None,
-            quote_ctx,
-        ))?;
-        self.send_message_with_repair(&self.msg_ctx.info.source.chat, rebuilt.payload, true)
+        self.block_on(view_once::extract_and_send_quoted(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+        ))
     }
 
     fn spyrvo_status(&self, chat_jid: &str) -> SpyRvoStatus {

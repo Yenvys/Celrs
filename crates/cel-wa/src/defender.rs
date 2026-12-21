@@ -5,7 +5,7 @@ use crate::ban::BanState;
 use crate::identity::{self, ResolvedIdentity};
 use crate::roster::RosterCache;
 use crate::throttle::SendThrottle;
-use cel_core::{BotConfig, is_lid_like_jid, normalize_digits, redact_log};
+use cel_core::{BotConfig, is_lid_like_jid, normalize_digits, normalize_phone_digits, redact_log};
 use cel_router::{sanitize_display_text, scan_text_with_limit};
 use cel_store::RuntimeState;
 use cel_types::{DefenseConfig, DefenseStatus};
@@ -503,8 +503,33 @@ fn is_owner_inbound(info: &MessageInfo, cfg: &BotConfig, sender_jid: &str, sende
     info.source
         .sender_alt
         .as_ref()
-        .map(|j| normalize_digits(&j.to_string()))
+        .map(|j| normalize_phone_digits(&j.to_string()))
         .is_some_and(|n| !n.is_empty() && cfg.owners.contains(&n))
+}
+
+fn is_whitelisted_sender(
+    info: &MessageInfo,
+    def_cfg: &DefenseConfig,
+    resolved_jid: &str,
+    resolved_num: &str,
+) -> bool {
+    if def_cfg.whitelist.is_empty() {
+        return false;
+    }
+    let candidates = [
+        (!is_lid_like_jid(resolved_jid)).then(|| normalize_phone_digits(resolved_jid)),
+        (!resolved_num.is_empty()).then(|| normalize_phone_digits(resolved_num)),
+        Some(normalize_phone_digits(&info.source.sender.to_string())),
+        info.source
+            .sender_alt
+            .as_ref()
+            .map(|j| normalize_phone_digits(&j.to_string())),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter(|n| !n.is_empty())
+        .any(|n| def_cfg.whitelist.iter().any(|w| w == &n))
 }
 
 fn is_blockable_jid(jid: &str) -> bool {
@@ -551,7 +576,9 @@ pub async fn check_and_enforce(
     } else {
         normalize_digits(&sender_jid)
     };
-    if is_owner_inbound(&ctx.info, cfg, &resolved_sender.jid, &sender_num) {
+    if is_owner_inbound(&ctx.info, cfg, &resolved_sender.jid, &sender_num)
+        || is_whitelisted_sender(&ctx.info, &def_cfg, &resolved_sender.jid, &sender_num)
+    {
         return false;
     }
 
@@ -823,5 +850,19 @@ mod tests {
         assert!(is_backlog_message(true, now, now, 30));
         assert!(is_backlog_message(false, now - 31, now, 30));
         assert!(!is_backlog_message(false, now - 5, now, 30));
+    }
+
+    #[test]
+    fn whitelist_matches_pn_and_alt_numbers() {
+        let mut cfg = DefenseConfig::default();
+        cfg.whitelist.push("628123456789".to_owned());
+
+        let mut info = MessageInfo::default();
+        info.source.sender = "99999999@lid".parse().unwrap();
+        info.source.sender_alt = Some("628123456789@s.whatsapp.net".parse().unwrap());
+        assert!(is_whitelisted_sender(&info, &cfg, "99999999@lid", "99999999"));
+
+        info.source.sender_alt = Some("628999888777@s.whatsapp.net".parse().unwrap());
+        assert!(!is_whitelisted_sender(&info, &cfg, "99999999@lid", "99999999"));
     }
 }

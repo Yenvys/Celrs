@@ -46,6 +46,8 @@ pub struct DefenseConfig {
     pub max_text_chars: usize,
     #[serde(default = "default_allow_status")]
     pub allow_status: Vec<String>,
+    #[serde(default)]
+    pub whitelist: Vec<String>,
 }
 
 impl Default for DefenseConfig {
@@ -59,6 +61,7 @@ impl Default for DefenseConfig {
             anti_flood: true,
             max_text_chars: DEFAULT_MAX_TEXT_CHARS,
             allow_status: default_allow_status(),
+            whitelist: Vec::new(),
         }
     }
 }
