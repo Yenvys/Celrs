@@ -55,7 +55,7 @@ fn spec_needs_media(spec: &str) -> bool {
         "invert", "mirror", "rotate", "compress", "kompres", "mute", "trim", "cut",
         "bass", "slow", "nightcore", "reverse"
     ],
-    category = "media",
+    category = "tools",
     usage = "<opsi/format> (reply/kirim media)",
     description = "Konversi lengkap media, dokumen (PDF/Convertio), efek foto/audio, kompres, trim, tourl, & Live Photo"
 )]

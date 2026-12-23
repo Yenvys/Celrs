@@ -15,7 +15,7 @@ fn parse_scale(args: &[String]) -> u8 {
 #[cel_plugin(
     name = "hd",
     aliases = ["hd", "hdimg", "upscale", "remini", "enhance"],
-    category = "media",
+    category = "tools",
     usage = "[2x|4x] (kirim/reply foto)",
     description = "Tingkatkan resolusi & ketajaman foto (iLoveIMG / Lanczos HD)"
 )]

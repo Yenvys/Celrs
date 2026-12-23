@@ -88,16 +88,15 @@ pub fn cel_plugin(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let cat_tokens = match category.to_ascii_lowercase().as_str() {
-        "general" => quote!(::cel_plugin_api::CommandCategory::General),
+        "tools" | "general" | "media" => quote!(::cel_plugin_api::CommandCategory::Tools),
         "downloader" => quote!(::cel_plugin_api::CommandCategory::Downloader),
-        "media" => quote!(::cel_plugin_api::CommandCategory::Media),
         "sticker" => quote!(::cel_plugin_api::CommandCategory::Sticker),
         "search" => quote!(::cel_plugin_api::CommandCategory::Search),
         "owner" => quote!(::cel_plugin_api::CommandCategory::Owner),
         _ => {
             return syn::Error::new_spanned(
                 &func.sig.ident,
-                "category harus 'general', 'downloader', 'media', 'sticker', 'search', atau 'owner'",
+                "category harus 'tools', 'downloader', 'sticker', 'search', atau 'owner'",
             )
             .to_compile_error()
             .into();

@@ -212,7 +212,7 @@ fn handle_stat(ctx: &PluginContext) -> BotResult<()> {
         stats.arch,
         stats.cpu_cores,
         std::process::id(),
-        super::super::general::format_uptime(ctx.actions.uptime_secs()),
+        super::super::tools::format_uptime(ctx.actions.uptime_secs()),
     ))
 }
 

@@ -3,7 +3,7 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 #[cel_plugin(
     name = "ping",
     aliases = ["ping", "p", "status"],
-    category = "general",
+    category = "tools",
     description = "Cek latensi respon lokal dan ping ke server WhatsApp"
 )]
 fn handle_ping(ctx: &PluginContext) -> BotResult<()> {

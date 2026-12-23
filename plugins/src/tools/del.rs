@@ -4,7 +4,7 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 #[cel_plugin(
     name = "del",
     aliases = ["del", "delete"],
-    category = "general",
+    category = "tools",
     description = "Hapus pesan yang di-reply (pesan sendiri atau pesan grup jika bot admin)"
 )]
 fn handle_del(ctx: &PluginContext) -> BotResult<()> {

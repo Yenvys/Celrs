@@ -1,4 +1,6 @@
+pub mod convert;
 pub mod del;
+pub mod hd;
 pub mod info;
 pub mod menu;
 pub mod ping;

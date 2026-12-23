@@ -8,7 +8,7 @@ fn on_off(flag: bool) -> &'static str {
 #[cel_plugin(
     name = "info",
     aliases = ["info", "i", "botinfo"],
-    category = "general",
+    category = "tools",
     description = "Statistik sistem, memori, CPU, runtime bot, dan info command",
     usage = "[command]"
 )]
@@ -134,11 +134,24 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         prefixes.join(" ")
     };
 
+    let caller_disp = if caller.push_name.is_empty() {
+        format!("`{}` ({role})", caller.sender_num)
+    } else {
+        format!("{} · `{}` ({role})", caller.push_name, caller.sender_num)
+    };
+    let visible_cmds = ctx
+        .plugins
+        .iter()
+        .filter(|m| !m.owner_only || caller.is_owner)
+        .count();
+    let rfr_state = on_off(ctx.actions.claude_watch_enabled());
+    let rfr_x = ctx.actions.claude_watch_x_status();
+
     ctx.reply(format!(
         "♯ *INFO BOT — {}*\n\
          > *Versi:* v{} | *Platform:* {}/{}\n\
          > *Mode:* `{}` | *Prefix:* `{}` | *Lang:* `{}`\n\
-         > *Uptime:* {} | *Command:* {}\n\n\
+         > *Runtime:* {} | *Total:* {visible_cmds} Commands\n\n\
          ♯ *Sistem & Memori*\n\
          > *RAM Bot:* {}\n\
          > *RAM Host:* {}\n\
@@ -147,11 +160,12 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
          ♯ *Konfigurasi Aktif*\n\
          > *AntiCall:* `{}` | *AutoRead:* `{}`\n\
          > *TypoSuggest:* `{}` | *NoPrefix:* `{}`\n\
-         > *SpyRVO:* `{}` | *Defender:* `{}` ({} diblokir)\n\n\
+         > *SpyRVO:* `{}` | *Defender:* `{}` ({} diblokir)\n\
+         > *RFR Watcher:* `{rfr_state}` | *X:* `{rfr_x}`\n\n\
          ♯ *Sesi Chat*\n\
-         > *Pengirim:* `{}` ({})\n\
+         > *Pengirim:* {caller_disp}\n\
          > *Lokasi:* {}\n\
-         > *Tip:* `{}{} <command>` untuk detail fitur",
+         > *Tip:* `{}{} <cmd>` detail · `{}menu <kategori>` filter",
         ctx.actions.bot_name(),
         env!("CARGO_PKG_VERSION"),
         stats.os,
@@ -160,7 +174,6 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         prefix_disp,
         rt.lang,
         super::format_uptime(ctx.actions.uptime_secs()),
-        ctx.plugins.len(),
         bot_ram,
         host_ram,
         cpu_info,
@@ -172,10 +185,9 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         on_off(rt.spyrvo_global),
         on_off(rt.defense_active),
         rt.defense_blocked,
-        caller.sender_num,
-        role,
         chat_info,
         ctx.prefix,
-        ctx.command
+        ctx.command,
+        ctx.prefix
     ))
 }

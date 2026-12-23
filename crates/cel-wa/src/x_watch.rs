@@ -68,6 +68,21 @@ pub fn status_label() -> &'static str {
 fn ensure_cookie_file(data_dir: &Path, auth_token: &str, ct0: &str) -> BotResult<PathBuf> {
     fs::create_dir_all(data_dir)?;
     let path = data_dir.join("x_cookies.json");
+    // Preserve refreshed jar cookies (e.g. rotated ct0 / __cf_bm) while auth_token matches .env.
+    if let Ok(existing) = fs::read_to_string(&path)
+        && let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&existing)
+        && let Some(cur_auth) = arr
+            .iter()
+            .find(|c| c["name"].as_str() == Some("auth_token"))
+            .and_then(|c| c["value"].as_str())
+        && cur_auth == auth_token
+        && arr
+            .iter()
+            .any(|c| c["name"].as_str() == Some("ct0") && !c["value"].as_str().unwrap_or("").is_empty())
+    {
+        return Ok(path);
+    }
+
     let json = serde_json::json!([
         {
             "name": "auth_token",
@@ -87,16 +102,36 @@ fn ensure_cookie_file(data_dir: &Path, auth_token: &str, ct0: &str) -> BotResult
         }
     ]);
     let content = serde_json::to_string(&json)?;
-    let needs_write = fs::read_to_string(&path).ok().as_deref() != Some(content.as_str());
-    if needs_write {
-        fs::write(&path, &content)?;
+    fs::write(&path, &content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+fn commit_refreshed_cookie_jar(jar_tmp: &Path, cookie_path: &Path) {
+    let Ok(raw) = fs::read_to_string(jar_tmp) else {
+        return;
+    };
+    let valid = serde_json::from_str::<Vec<serde_json::Value>>(&raw).is_ok_and(|arr| {
+        arr.iter()
+            .any(|c| c["name"].as_str() == Some("auth_token") && !c["value"].as_str().unwrap_or("").is_empty())
+            && arr
+                .iter()
+                .any(|c| c["name"].as_str() == Some("ct0") && !c["value"].as_str().unwrap_or("").is_empty())
+    });
+    if valid {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(jar_tmp, fs::Permissions::from_mode(0o600));
         }
+        let _ = fs::rename(jar_tmp, cookie_path);
+    } else {
+        let _ = fs::remove_file(jar_tmp);
     }
-    Ok(path)
 }
 
 pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHit>> {
@@ -109,11 +144,16 @@ pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHi
     };
 
     let cookie_path = ensure_cookie_file(data_dir, &auth_token, &ct0)?;
+    let jar_tmp = data_dir.join("x_cookies.jar.tmp");
+    let _ = fs::remove_file(&jar_tmp);
+
     let mut child = Command::new(bin)
         .args([
             "fetch",
             "--cookie",
             &cookie_path.to_string_lossy(),
+            "--cookie-jar",
+            &jar_tmp.to_string_lossy(),
             "--dump",
             "html",
             "--wait-until",
@@ -171,9 +211,11 @@ pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHi
     });
 
     if timed_out {
+        let _ = fs::remove_file(&jar_tmp);
         return Err(BotError::Download("lightpanda X search timeout".to_owned()));
     }
     if !status.is_some_and(|s| s.success()) {
+        let _ = fs::remove_file(&jar_tmp);
         let err_txt = String::from_utf8_lossy(&stderr_buf);
         let short: String = err_txt.trim().chars().take(180).collect();
         return Err(BotError::Download(format!(
@@ -183,11 +225,13 @@ pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHi
 
     let html = String::from_utf8_lossy(&stdout_buf);
     if html.contains("jf/onboarding/web") || html.contains("Continue with phone") {
+        let _ = fs::remove_file(&jar_tmp);
         return Err(BotError::Download(
             "sesi cookie X tidak valid / perlu login ulang (X_AUTH_TOKEN & X_CT0)".to_owned(),
         ));
     }
 
+    commit_refreshed_cookie_jar(&jar_tmp, &cookie_path);
     Ok(parse_x_search_html(&html, true))
 }
 
@@ -340,5 +384,27 @@ mod tests {
     fn extracts_tco_links_safely() {
         let sample = r#"<a href="https://t.co/dGGxupf0VQ">link</a> and https://t.co/dGGxupf0VQ and https://t.co/ab"#;
         assert_eq!(extract_tco_urls(sample), vec!["https://t.co/dGGxupf0VQ"]);
+    }
+
+    #[test]
+    fn preserves_jar_when_auth_token_matches_and_reseeds_on_change() {
+        let dir = std::env::temp_dir().join(format!("cel-xjar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p = ensure_cookie_file(&dir, "tok_a", "ct0_old").unwrap();
+        let tmp = dir.join("x_cookies.jar.tmp");
+        fs::write(
+            &tmp,
+            r#"[{"name":"auth_token","value":"tok_a","domain":".x.com"},{"name":"ct0","value":"ct0_new","domain":".x.com"},{"name":"__cf_bm","value":"bm1","domain":".x.com"}]"#,
+        )
+        .unwrap();
+        commit_refreshed_cookie_jar(&tmp, &p);
+        let _ = ensure_cookie_file(&dir, "tok_a", "ct0_old").unwrap();
+        let kept = fs::read_to_string(&p).unwrap();
+        assert!(kept.contains("ct0_new") && kept.contains("bm1"));
+
+        let _ = ensure_cookie_file(&dir, "tok_b", "ct0_b").unwrap();
+        let reset = fs::read_to_string(&p).unwrap();
+        assert!(reset.contains("tok_b") && reset.contains("ct0_b"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

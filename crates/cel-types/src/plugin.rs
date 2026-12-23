@@ -4,9 +4,8 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandCategory {
-    General,
+    Tools,
     Downloader,
-    Media,
     Sticker,
     Search,
     Owner,
@@ -15,9 +14,8 @@ pub enum CommandCategory {
 impl CommandCategory {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::General => "Umum",
+            Self::Tools => "Tools",
             Self::Downloader => "Downloader",
-            Self::Media => "Media",
             Self::Sticker => "Sticker",
             Self::Search => "Search",
             Self::Owner => "Owner",

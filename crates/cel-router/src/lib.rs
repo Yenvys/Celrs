@@ -166,7 +166,7 @@ mod tests {
             panic!("boom");
         }
         let entry = PluginEntry {
-            meta: PluginMeta::simple("boom", &["boom"], CommandCategory::General, "panic test"),
+            meta: PluginMeta::simple("boom", &["boom"], CommandCategory::Tools, "panic test"),
             handler: panicking,
         };
         let actions = Arc::new(MockActions {

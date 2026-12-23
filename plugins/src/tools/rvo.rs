@@ -4,7 +4,7 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 #[cel_plugin(
     name = "rvo",
     aliases = ["rvo", "readviewonce", "once"],
-    category = "general",
+    category = "tools",
     description = "Ekstrak pesan media sekali lihat (view-once) yang di-reply"
 )]
 fn handle_rvo(ctx: &PluginContext) -> BotResult<()> {
