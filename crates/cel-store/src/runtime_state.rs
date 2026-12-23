@@ -26,6 +26,10 @@ pub struct PersistedState {
     pub no_prefix: Option<bool>,
     #[serde(default)]
     pub vps_watch: bool,
+    #[serde(default)]
+    pub claude_watch: bool,
+    #[serde(default)]
+    pub claude_watch_seen: Vec<String>,
 }
 
 impl Default for PersistedState {
@@ -39,6 +43,8 @@ impl Default for PersistedState {
             prefixes: None,
             no_prefix: None,
             vps_watch: false,
+            claude_watch: false,
+            claude_watch_seen: Vec::new(),
         }
     }
 }
@@ -168,6 +174,39 @@ impl RuntimeState {
         self.update_and_save(|s| s.vps_watch = enabled)
     }
 
+    pub fn claude_watch(&self) -> bool {
+        self.inner.read().map(|g| g.claude_watch).unwrap_or(false)
+    }
+
+    pub fn set_claude_watch(&self, enabled: bool) -> BotResult<()> {
+        self.update_and_save(|s| s.claude_watch = enabled)
+    }
+
+    /// Marks incoming referral codes/URLs as seen (capped to last 150) and returns only unseen indices.
+    pub fn filter_new_claude_referrals(&self, urls: &[String]) -> BotResult<Vec<usize>> {
+        let mut new_indices = Vec::new();
+        let mut changed = false;
+        let snapshot = {
+            let mut guard = self.inner.write().expect("runtime state lock poisoned");
+            for (idx, url) in urls.iter().enumerate() {
+                if !guard.claude_watch_seen.iter().any(|seen| seen == url) {
+                    guard.claude_watch_seen.push(url.clone());
+                    new_indices.push(idx);
+                    changed = true;
+                }
+            }
+            if guard.claude_watch_seen.len() > 150 {
+                let excess = guard.claude_watch_seen.len() - 150;
+                guard.claude_watch_seen.drain(..excess);
+            }
+            changed.then(|| guard.clone())
+        };
+        if let Some(snap) = snapshot {
+            save_atomic(&self.path, &snap)?;
+        }
+        Ok(new_indices)
+    }
+
     pub fn is_plugin_disabled(&self, name: &str) -> bool {
         self.inner
             .read()
@@ -222,6 +261,17 @@ mod tests {
             reloaded2.effective_prefixes(&[".".to_owned()], false),
             (Vec::<String>::new(), true)
         );
+        let first = reloaded2
+            .filter_new_claude_referrals(&[
+                "https://claude.ai/referral/abc123".to_owned(),
+                "https://claude.ai/referral/xyz999".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(first, vec![0, 1]);
+        let second = reloaded2
+            .filter_new_claude_referrals(&["https://claude.ai/referral/abc123".to_owned()])
+            .unwrap();
+        assert!(second.is_empty());
         let _ = fs::remove_file(&path);
     }
 }

@@ -156,6 +156,17 @@ pub trait BotActions: Send + Sync {
             "pengaturan watchdog VPS tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    fn claude_watch_enabled(&self) -> bool {
+        false
+    }
+    fn set_claude_watch(&self, _enabled: bool) -> BotResult<()> {
+        Err(cel_types::BotError::Store(
+            "pengaturan watcher Claude tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn claude_watch_target(&self) -> &'static str {
+        "120363414081933691@g.us"
+    }
     fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
         std::thread::spawn(work);
     }

@@ -15,6 +15,7 @@ pub mod search;
 pub mod serializer;
 pub mod session_cleanup;
 pub mod sticker;
+pub mod threads_watch;
 pub mod throttle;
 pub mod view_once;
 

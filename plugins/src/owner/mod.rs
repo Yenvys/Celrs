@@ -12,6 +12,7 @@ pub mod fm;
 pub mod mode;
 pub mod prefix;
 pub mod restart;
+pub mod rfr;
 pub mod spyrvo;
 pub mod vps;
 

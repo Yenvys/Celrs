@@ -6,6 +6,7 @@ use crate::retry_quarantine;
 use crate::roster::RosterCache;
 use crate::serializer::build_incoming;
 use crate::session_cleanup;
+use crate::threads_watch;
 use crate::throttle::SendThrottle;
 use crate::view_once;
 use cel_core::{BotConfig, LoginMethod, collect_stats, normalize_phone_digits, redact_log};
@@ -25,6 +26,8 @@ use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event, Unavaila
 const MAINTENANCE_INTERVAL_SECS: u64 = 600;
 const WATCHDOG_INTERVAL_SECS: u64 = 300;
 const WATCHDOG_COOLDOWN_SECS: u64 = 1800;
+const CLAUDE_WATCH_INTERVAL_SECS: u64 = 60;
+pub const CLAUDE_WATCH_TARGET_JID: &str = "120363414081933691@g.us";
 const TC_RETENTION_SECS: i64 = 7 * 86_400;
 
 fn now_secs() -> i64 {
@@ -224,6 +227,98 @@ fn spawn_vps_watchdog(
     })
 }
 
+fn format_age_short(taken_at: i64) -> String {
+    if taken_at <= 0 {
+        return "baru".to_owned();
+    }
+    let diff = now_secs().saturating_sub(taken_at);
+    if diff < 60 {
+        format!("{diff} dtk lalu")
+    } else if diff < 3600 {
+        format!("{} mnt lalu", diff / 60)
+    } else {
+        format!("{} jam lalu", diff / 3600)
+    }
+}
+
+fn spawn_claude_watcher(
+    client: Arc<Client>,
+    state: Arc<RuntimeState>,
+    ban: Arc<BanState>,
+    throttle: Arc<SendThrottle>,
+    wake: Arc<Notify>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let period = Duration::from_secs(CLAUDE_WATCH_INTERVAL_SECS);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = wake.notified() => {}
+            }
+            if !state.claude_watch() || client.pn().is_none() {
+                continue;
+            }
+
+            let res = tokio::task::spawn_blocking(threads_watch::fetch_recent_referrals).await;
+            let hits = match res {
+                Ok(Ok(h)) => h,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "claude_watch scrape gagal");
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "claude_watch task gagal");
+                    continue;
+                }
+            };
+            if hits.is_empty() {
+                continue;
+            }
+
+            let urls: Vec<String> = hits.iter().map(|h| h.referral_url.clone()).collect();
+            let new_idxs = match state.filter_new_claude_referrals(&urls) {
+                Ok(idxs) => idxs,
+                Err(err) => {
+                    tracing::warn!(error = %err, "gagal menyimpan state claude_watch");
+                    continue;
+                }
+            };
+            if new_idxs.is_empty() {
+                continue;
+            }
+
+            let mut blocks = Vec::new();
+            for idx in new_idxs.into_iter().take(3) {
+                let h = &hits[idx];
+                blocks.push(format!(
+                    "> • *Link:* {}\n> • *Akun:* @{} ({})\n> • *Post:* {}",
+                    h.referral_url,
+                    h.username,
+                    format_age_short(h.taken_at),
+                    h.post_url
+                ));
+            }
+            let text = format!("⚡ *CLAUDE REFERRAL UPDATE*\n{}", blocks.join("\n>\n"));
+
+            if !ban.may_send(CLAUDE_WATCH_TARGET_JID, Instant::now()) {
+                continue;
+            }
+            if let Ok(jid) = CLAUDE_WATCH_TARGET_JID.parse::<Jid>() {
+                throttle.wait(CLAUDE_WATCH_TARGET_JID).await;
+                if let Err(err) = client
+                    .send(whatsapp_rust::SendRequest::new(&jid, wa::Message::text(&text)))
+                    .await
+                {
+                    tracing::warn!(error = %err, "gagal kirim notif claude_watch ke grup");
+                }
+            }
+        }
+    })
+}
+
 pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownReason {
     if let Some(parent) = cfg.wa_db_path.parent()
         && let Err(err) = fs::create_dir_all(parent)
@@ -243,6 +338,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
     let dedup = Arc::new(InboundDedup::new());
     let roster_cache = Arc::new(RosterCache::new());
     let restart_signal = Arc::new(Notify::new());
+    let claude_wake = Arc::new(Notify::new());
     let terminal_reason: Arc<Mutex<Option<ShutdownReason>>> = Arc::new(Mutex::new(None));
     let shutdown_notify = Arc::new(Notify::new());
 
@@ -291,6 +387,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
     let msg_dedup = Arc::clone(&dedup);
     let msg_roster = Arc::clone(&roster_cache);
     let msg_restart = Arc::clone(&restart_signal);
+    let msg_claude_wake = Arc::clone(&claude_wake);
 
     let ev_term = Arc::clone(&terminal_reason);
     let ev_notify = Arc::clone(&shutdown_notify);
@@ -425,6 +522,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
             let dedup = Arc::clone(&msg_dedup);
             let roster = Arc::clone(&msg_roster);
             let restart = Arc::clone(&msg_restart);
+            let claude_wake = Arc::clone(&msg_claude_wake);
             async move {
                 let received_at = Instant::now();
                 let chat_str = ctx.info.source.chat.to_string();
@@ -483,6 +581,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                         ban,
                         throttle,
                         restart,
+                        claude_wake,
                     ));
                     let _ = tokio::task::spawn_blocking(move || {
                         cel_router::dispatch(incoming, &cfg, &state, actions)
@@ -506,6 +605,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
     }
 
     let watchdog_client = bot.client();
+    let claude_client = bot.client();
     let handle = bot.spawn();
     let maint_task = spawn_maintenance(backend, db_str);
     let watchdog_task = spawn_vps_watchdog(
@@ -514,6 +614,13 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
         Arc::clone(&state),
         Arc::clone(&ban_state),
         Arc::clone(&throttle),
+    );
+    let claude_task = spawn_claude_watcher(
+        claude_client,
+        Arc::clone(&state),
+        Arc::clone(&ban_state),
+        Arc::clone(&throttle),
+        Arc::clone(&claude_wake),
     );
 
     let exit_reason = tokio::select! {
@@ -531,6 +638,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
     tracing::info!("Mematikan bot ({exit_reason})...");
     maint_task.abort();
     watchdog_task.abort();
+    claude_task.abort();
     let _report = handle.shutdown().await;
     exit_reason
 }

@@ -30,9 +30,11 @@ pub struct WaBotActions {
     ban: Arc<BanState>,
     throttle: Arc<SendThrottle>,
     restart_signal: Arc<Notify>,
+    claude_wake: Arc<Notify>,
 }
 
 impl WaBotActions {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         msg_ctx: MessageContext,
         cfg: Arc<BotConfig>,
@@ -41,6 +43,7 @@ impl WaBotActions {
         ban: Arc<BanState>,
         throttle: Arc<SendThrottle>,
         restart_signal: Arc<Notify>,
+        claude_wake: Arc<Notify>,
     ) -> Self {
         Self {
             cfg,
@@ -50,6 +53,7 @@ impl WaBotActions {
             ban,
             throttle,
             restart_signal,
+            claude_wake,
         }
     }
 
@@ -463,6 +467,22 @@ impl BotActions for WaBotActions {
 
     fn set_vps_watch(&self, enabled: bool) -> BotResult<()> {
         self.state.set_vps_watch(enabled)
+    }
+
+    fn claude_watch_enabled(&self) -> bool {
+        self.state.claude_watch()
+    }
+
+    fn set_claude_watch(&self, enabled: bool) -> BotResult<()> {
+        self.state.set_claude_watch(enabled)?;
+        if enabled {
+            self.claude_wake.notify_one();
+        }
+        Ok(())
+    }
+
+    fn claude_watch_target(&self) -> &'static str {
+        crate::runner::CLAUDE_WATCH_TARGET_JID
     }
 
     fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
