@@ -11,18 +11,6 @@ fn matches_category(cat: CommandCategory, filter: &str) -> bool {
         && (filter.contains("general") || filter.contains("umum") || filter.contains("media"))
 }
 
-fn category_prefix(cat: CommandCategory) -> &'static str {
-    match cat {
-        CommandCategory::Tools => "♯ *TOOLS*         ",
-        CommandCategory::Downloader => "♯ *DOWNLOADER* ",
-        CommandCategory::Sticker => "♯ *STICKER*      ",
-        CommandCategory::Search => "♯ *SEARCH*       ",
-        CommandCategory::Owner => "♯ *OWNER*       ",
-    }
-}
-
-const MENU_FOOTER: &str = "✦────────────────────✦";
-
 #[cel_plugin(
     name = "menu",
     aliases = ["menu", "help"],
@@ -63,25 +51,20 @@ fn handle_menu(ctx: &PluginContext) -> BotResult<()> {
         )));
     }
 
-    if is_filtered {
-        let sections: Vec<String> = grouped
-            .into_iter()
-            .map(|(cat, items)| {
-                format!(
-                    "♯ *{}*\n{}",
-                    cat.label().to_ascii_uppercase(),
-                    items.join("\n")
-                )
-            })
-            .collect();
-        return ctx.reply(sections.join("\n\n"));
-    }
-
     let mut lines: Vec<String> = grouped
         .into_iter()
-        .map(|(cat, items)| format!("{}{}", category_prefix(cat), items.join(", ")))
+        .map(|(cat, items)| {
+            let body = if is_filtered {
+                items.join("\n")
+            } else {
+                format!("> {}", items.join(", "))
+            };
+            format!("♯ *{}*\n{body}", cat.label().to_ascii_uppercase())
+        })
         .collect();
-    lines.push(MENU_FOOTER.to_owned());
+    if !is_filtered {
+        lines.push("✦────────────────────✦".to_owned());
+    }
 
-    ctx.reply(lines.join("\n"))
+    ctx.reply(lines.join(if is_filtered { "\n\n" } else { "\n" }))
 }
