@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
-const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
+const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 
 #[derive(Debug, PartialEq, Eq)]
 enum RestartAction {
@@ -286,9 +286,9 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                 let profile = if release { "release" } else { "debug" };
                 let t0 = Instant::now();
                 let build_args: Vec<&str> = if release {
-                    vec!["build", "--release", "--bin", "cel-bot"]
+                    vec!["build", "--release", "-j", "1", "--bin", "cel-bot"]
                 } else {
-                    vec!["build", "--bin", "cel-bot"]
+                    vec!["build", "-j", "1", "--bin", "cel-bot"]
                 };
 
                 match run_step(
