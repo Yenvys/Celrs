@@ -167,6 +167,9 @@ pub trait BotActions: Send + Sync {
     fn claude_watch_target(&self) -> &'static str {
         "120363414081933691@g.us"
     }
+    fn claude_watch_x_status(&self) -> &'static str {
+        "OFF"
+    }
     fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
         std::thread::spawn(work);
     }

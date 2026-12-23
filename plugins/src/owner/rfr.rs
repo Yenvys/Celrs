@@ -13,18 +13,19 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
     let arg = ctx.args.first().map(|s| s.to_ascii_lowercase());
     let enabled = ctx.actions.claude_watch_enabled();
     let target = ctx.actions.claude_watch_target();
+    let x_status = ctx.actions.claude_watch_x_status();
 
     match arg.as_deref() {
         Some("on" | "1" | "aktif" | "enable" | "start") => {
             if enabled {
                 return ctx.reply(messages::warn(&format!(
-                    "*Claude Referral Watcher* sudah *AKTIF*.\n> • Target: `{target}`\n> • Interval: `1 menit`"
+                    "*Claude Referral Watcher* sudah *AKTIF*.\n> • Target: `{target}`\n> • Interval: `1 menit`\n> • Sumber X: `{x_status}`"
                 )));
             }
             ctx.actions.set_claude_watch(true)?;
             let _ = ctx.react("✅");
             ctx.reply(messages::ok(&format!(
-                "*Claude Referral Watcher* diaktifkan.\n> • Target: `{target}`\n> • Interval: `1 menit` (cek pertama berjalan sekarang)"
+                "*Claude Referral Watcher* diaktifkan.\n> • Target: `{target}`\n> • Interval: `1 menit` (cek pertama berjalan sekarang)\n> • Sumber X: `{x_status}`"
             )))
         }
         Some("off" | "0" | "mati" | "disable" | "stop") => {
@@ -48,8 +49,9 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
                     if enabled { "AKTIF" } else { "NONAKTIF" }
                 ),
                 &format!("Target kirim: `{target}`"),
+                &format!("Threads: `AKTIF` · X: `{x_status}`"),
             ],
-            "Claude Threads Watcher",
+            "Claude Threads & X Watcher",
         )),
     }
 }

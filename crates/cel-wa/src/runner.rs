@@ -9,6 +9,7 @@ use crate::session_cleanup;
 use crate::threads_watch;
 use crate::throttle::SendThrottle;
 use crate::view_once;
+use crate::x_watch;
 use cel_core::{BotConfig, LoginMethod, collect_stats, normalize_phone_digits, redact_log};
 use cel_store::RuntimeState;
 use cel_types::{LogoutReason, ShutdownReason};
@@ -243,6 +244,7 @@ fn format_age_short(taken_at: i64) -> String {
 
 fn spawn_claude_watcher(
     client: Arc<Client>,
+    cfg: Arc<BotConfig>,
     state: Arc<RuntimeState>,
     ban: Arc<BanState>,
     throttle: Arc<SendThrottle>,
@@ -262,13 +264,37 @@ fn spawn_claude_watcher(
                 continue;
             }
 
-            let res = tokio::task::spawn_blocking(threads_watch::fetch_recent_referrals).await;
-            let hits = match res {
-                Ok(Ok(h)) => h,
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "claude_watch scrape gagal");
-                    continue;
+            let data_dir = cfg.data_dir.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let mut combined: Vec<(&'static str, threads_watch::ClaudeReferralHit)> =
+                    Vec::new();
+                match threads_watch::fetch_recent_referrals() {
+                    Ok(items) => {
+                        for h in items {
+                            combined.push(("Threads", h));
+                        }
+                    }
+                    Err(err) => tracing::warn!(error = %err, "rfr Threads scrape gagal"),
                 }
+                if x_watch::is_configured() {
+                    match x_watch::fetch_recent_referrals(&data_dir) {
+                        Ok(items) => {
+                            for h in items {
+                                combined.push(("X", h));
+                            }
+                        }
+                        Err(err) => tracing::warn!(error = %err, "rfr X (Lightpanda) scrape gagal"),
+                    }
+                }
+                combined.sort_by(|a, b| b.1.taken_at.cmp(&a.1.taken_at));
+                let mut dedup_urls = std::collections::HashSet::new();
+                combined.retain(|(_, h)| dedup_urls.insert(h.referral_url.clone()));
+                combined
+            })
+            .await;
+
+            let hits = match res {
+                Ok(h) => h,
                 Err(err) => {
                     tracing::warn!(error = %err, "claude_watch task gagal");
                     continue;
@@ -278,7 +304,7 @@ fn spawn_claude_watcher(
                 continue;
             }
 
-            let urls: Vec<String> = hits.iter().map(|h| h.referral_url.clone()).collect();
+            let urls: Vec<String> = hits.iter().map(|(_, h)| h.referral_url.clone()).collect();
             let new_idxs = match state.filter_new_claude_referrals(&urls) {
                 Ok(idxs) => idxs,
                 Err(err) => {
@@ -292,10 +318,11 @@ fn spawn_claude_watcher(
 
             let mut blocks = Vec::new();
             for idx in new_idxs.into_iter().take(3) {
-                let h = &hits[idx];
+                let (source, h) = &hits[idx];
                 blocks.push(format!(
-                    "> • *Link:* {}\n> • *Akun:* @{} ({})\n> • *Post:* {}",
+                    "> • *Link:* {}\n> • *Sumber:* {} · @{} ({})\n> • *Post:* {}",
                     h.referral_url,
+                    source,
                     h.username,
                     format_age_short(h.taken_at),
                     h.post_url
@@ -617,6 +644,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
     );
     let claude_task = spawn_claude_watcher(
         claude_client,
+        Arc::clone(&cfg),
         Arc::clone(&state),
         Arc::clone(&ban_state),
         Arc::clone(&throttle),

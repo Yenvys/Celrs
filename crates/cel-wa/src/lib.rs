@@ -18,5 +18,6 @@ pub mod sticker;
 pub mod threads_watch;
 pub mod throttle;
 pub mod view_once;
+pub mod x_watch;
 
 pub use runner::run_bot;

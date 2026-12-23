@@ -485,6 +485,10 @@ impl BotActions for WaBotActions {
         crate::runner::CLAUDE_WATCH_TARGET_JID
     }
 
+    fn claude_watch_x_status(&self) -> &'static str {
+        crate::x_watch::status_label()
+    }
+
     fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
         tokio::task::spawn_blocking(work);
     }
