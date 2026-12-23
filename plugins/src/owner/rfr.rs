@@ -5,7 +5,7 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
     name = "rfr",
     aliases = ["rfr"],
     category = "owner",
-    description = "Auto-pantau link referral Claude terbaru dari Threads tiap 1 menit",
+    description = "Auto-pantau link referral Claude terbaru dari Threads & X tiap 1 menit",
     usage = "<on|off>",
     owner_only = true
 )]
@@ -40,8 +40,8 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
             &ctx.prefix,
             &format!("{} <on|off>", ctx.command),
             &[
-                &format!("{} on (mulai pantau link referral Claude tiap 1 menit)", ctx.command),
-                &format!("{} off (hentikan watcher agar tidak kerja terus)", ctx.command),
+                &format!("{} on", ctx.command),
+                &format!("{} off", ctx.command),
             ],
             &[
                 &format!(

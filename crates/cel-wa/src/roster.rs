@@ -63,6 +63,16 @@ pub(crate) fn format_chat_with_cached_subject(chat_jid: &str) -> String {
     chat_jid.to_owned()
 }
 
+pub(crate) async fn resolve_group_subject(client: &Client, group_jid: &str) -> Option<String> {
+    if let Some(subj) = cached_group_subject(group_jid) {
+        return Some(subj);
+    }
+    let jid: Jid = group_jid.parse().ok()?;
+    let meta = client.groups().fetch_metadata(&jid).await.ok()?;
+    note_group_subject(group_jid, meta.subject.as_deref());
+    cached_group_subject(group_jid)
+}
+
 pub(crate) async fn resolve_chat_label(client: &Client, chat: &Jid) -> String {
     let chat_str = chat.to_string();
     if !chat.is_group() {

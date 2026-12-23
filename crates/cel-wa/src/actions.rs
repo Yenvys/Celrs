@@ -481,8 +481,12 @@ impl BotActions for WaBotActions {
         Ok(())
     }
 
-    fn claude_watch_target(&self) -> &'static str {
-        crate::runner::CLAUDE_WATCH_TARGET_JID
+    fn claude_watch_target(&self) -> String {
+        let jid = crate::runner::CLAUDE_WATCH_TARGET_JID;
+        match self.block_on(crate::roster::resolve_group_subject(&self.msg_ctx.client, jid)) {
+            Some(name) => format!("{jid} | {name}"),
+            None => jid.to_owned(),
+        }
     }
 
     fn claude_watch_x_status(&self) -> &'static str {

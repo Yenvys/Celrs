@@ -164,8 +164,8 @@ pub trait BotActions: Send + Sync {
             "pengaturan watcher Claude tidak tersedia di konteks ini".to_owned(),
         ))
     }
-    fn claude_watch_target(&self) -> &'static str {
-        "120363414081933691@g.us"
+    fn claude_watch_target(&self) -> String {
+        "120363414081933691@g.us".to_owned()
     }
     fn claude_watch_x_status(&self) -> &'static str {
         "OFF"
