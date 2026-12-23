@@ -117,21 +117,6 @@ pub trait BotActions: Send + Sync {
             "OCR tidak tersedia di konteks ini".to_owned(),
         ))
     }
-    fn remove_bg(&self) -> BotResult<()> {
-        Err(cel_types::BotError::PluginExec(
-            "remove background tidak tersedia di konteks ini".to_owned(),
-        ))
-    }
-    fn qr_tool(&self, _args: &str, _as_barcode: bool) -> BotResult<()> {
-        Err(cel_types::BotError::PluginExec(
-            "QR/barcode tool tidak tersedia di konteks ini".to_owned(),
-        ))
-    }
-    fn exif_tool(&self, _strip: bool) -> BotResult<()> {
-        Err(cel_types::BotError::PluginExec(
-            "EXIF tool tidak tersedia di konteks ini".to_owned(),
-        ))
-    }
     fn make_sticker(&self, _opts: &str) -> BotResult<()> {
         Err(cel_types::BotError::PluginExec(
             "pembuatan stiker tidak tersedia di konteks ini".to_owned(),

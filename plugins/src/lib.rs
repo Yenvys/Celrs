@@ -9,14 +9,11 @@ pub fn link_all() {
     std::hint::black_box(&downloader::play::PLUGIN_PLAY);
     std::hint::black_box(&downloader::spotify::PLUGIN_SPOTIFY);
     std::hint::black_box(&tools::convert::PLUGIN_CONVERT);
-    std::hint::black_box(&tools::exif::PLUGIN_EXIF);
     std::hint::black_box(&tools::hd::PLUGIN_HD);
     std::hint::black_box(&tools::info::PLUGIN_INFO);
     std::hint::black_box(&tools::menu::PLUGIN_MENU);
-    std::hint::black_box(&tools::nobg::PLUGIN_NOBG);
     std::hint::black_box(&tools::ocr::PLUGIN_OCR);
     std::hint::black_box(&tools::ping::PLUGIN_PING);
-    std::hint::black_box(&tools::qr::PLUGIN_QR);
     std::hint::black_box(&tools::rvo::PLUGIN_RVO);
     std::hint::black_box(&tools::tagall::PLUGIN_TAGALL);
     std::hint::black_box(&owner::clearsession::PLUGIN_CLEARSESSION);

@@ -349,33 +349,6 @@ impl BotActions for WaBotActions {
         ))
     }
 
-    fn remove_bg(&self) -> BotResult<()> {
-        self.block_on(crate::img_tools::nobg_and_send(
-            &self.msg_ctx,
-            &self.throttle,
-            &self.ban,
-        ))
-    }
-
-    fn qr_tool(&self, args: &str, as_barcode: bool) -> BotResult<()> {
-        self.block_on(crate::img_tools::qr_and_send(
-            &self.msg_ctx,
-            &self.throttle,
-            &self.ban,
-            args,
-            as_barcode,
-        ))
-    }
-
-    fn exif_tool(&self, strip: bool) -> BotResult<()> {
-        self.block_on(crate::img_tools::exif_and_send(
-            &self.msg_ctx,
-            &self.throttle,
-            &self.ban,
-            strip,
-        ))
-    }
-
     fn make_sticker(&self, opts: &str) -> BotResult<()> {
         self.block_on(sticker::make_sticker_and_send(
             &self.msg_ctx,
