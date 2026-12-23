@@ -91,7 +91,6 @@ pub fn cel_plugin(attr: TokenStream, item: TokenStream) -> TokenStream {
         "tools" | "general" | "media" => quote!(::cel_plugin_api::CommandCategory::Tools),
         "downloader" => quote!(::cel_plugin_api::CommandCategory::Downloader),
         "sticker" => quote!(::cel_plugin_api::CommandCategory::Sticker),
-        "search" => quote!(::cel_plugin_api::CommandCategory::Search),
         "owner" => quote!(::cel_plugin_api::CommandCategory::Owner),
         _ => {
             return syn::Error::new_spanned(

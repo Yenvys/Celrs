@@ -9,7 +9,12 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
     description = "Buat stiker dari foto/video atau rename watermark (pack|author) stiker"
 )]
 fn handle_s(ctx: &PluginContext) -> BotResult<()> {
-    let has_media = ctx.msg.has_media || ctx.msg.quoted.as_ref().is_some_and(|q| q.has_media);
+    let has_media = ctx.msg.has_media
+        || ctx
+            .msg
+            .quoted
+            .as_ref()
+            .is_some_and(|q| q.has_media || q.is_album);
     if !has_media {
         return ctx.reply(messages::format_usage(
             &ctx.prefix,
@@ -19,7 +24,7 @@ fn handle_s(ctx: &PluginContext) -> BotResult<()> {
                 &format!("{} crop (penuh 1:1 tanpa padding)", ctx.command),
                 &format!("{} PackKu|AuthorKu (rename watermark stiker)", ctx.command),
             ],
-            &["Video otomatis dipotong maks. 8 detik menjadi stiker animasi; `|` mengubah pack & author EXIF."],
+            &["Video otomatis dipotong maks. 8 detik menjadi stiker animasi; _|_ mengubah pack & author EXIF."],
             "Pembuat & Watermark Stiker WhatsApp",
         ));
     }

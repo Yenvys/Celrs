@@ -4,7 +4,7 @@ use crate::ban::BanState;
 use crate::throttle::SendThrottle;
 use cel_plugin_api::{BotError, BotResult};
 use rand::Rng;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -58,24 +58,7 @@ pub fn ffmpeg_bin() -> Option<&'static str> {
         .as_deref()
 }
 
-pub fn find_binary(name: &str, env_key: &str) -> Option<String> {
-    if let Ok(p) = std::env::var(env_key)
-        && !p.trim().is_empty()
-        && Path::new(p.trim()).exists()
-    {
-        return Some(p.trim().to_owned());
-    }
-    let checker = if cfg!(windows) { "where" } else { "which" };
-    if let Ok(out) = Command::new(checker).arg(name).output()
-        && out.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if let Some(first) = stdout.lines().map(str::trim).find(|s| !s.is_empty()) {
-            return Some(first.to_owned());
-        }
-    }
-    None
-}
+pub use cel_core::find_binary;
 
 pub(crate) struct TempFile(pub(crate) PathBuf);
 
@@ -363,8 +346,10 @@ pub async fn deliver_download(
                     parent_key.participant = Some(own.clone());
                 }
 
+                let parent_id_str = parent_res.message_id.to_string();
                 for item in &dl.items {
                     let inner = upload_and_build_media(&msg_ctx.client, item, None, None).await?;
+                    crate::sticker_pack::record_album_child(&chat_jid.to_string(), &parent_id_str, &inner);
                     let child = wrap_as_album_child(inner, parent_key.clone());
                     send_checked(msg_ctx, throttle, ban, chat_jid, child).await?;
                 }

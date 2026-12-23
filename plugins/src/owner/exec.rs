@@ -110,6 +110,39 @@ fn parse_exec_input(raw: &str) -> ExecAction {
     }
 }
 
+fn normalize_tree_cmd(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    let is_bare_tree = trimmed == "tree"
+        || trimmed
+            .strip_prefix("tree")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+    if !is_bare_tree {
+        return cmd.to_owned();
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let first_sep = tokens
+        .iter()
+        .position(|t| matches!(*t, "|" | "||" | "&&" | ";" | ">" | ">>"))
+        .unwrap_or(tokens.len());
+    let head = &tokens[..first_sep];
+
+    let has_depth = head.iter().any(|t| *t == "-L" || *t == "--level");
+    let has_ignore = head.iter().any(|t| *t == "-I");
+    if has_depth && has_ignore {
+        return cmd.to_owned();
+    }
+
+    let mut extra = String::new();
+    if !has_depth {
+        extra.push_str(" -L 2");
+    }
+    if !has_ignore {
+        extra.push_str(" -I 'target|.git|node_modules'");
+    }
+    format!("tree{extra}{}", &trimmed["tree".len()..])
+}
+
 fn strip_cwd_marker(raw_stdout: &str) -> (String, Option<PathBuf>) {
     let mut kept = Vec::new();
     let mut next_cwd = None;
@@ -134,7 +167,7 @@ fn apply_inline_env_or_cd(cmd: &str, session: &mut ShellSession) -> Option<Strin
             let target = PathBuf::from(home);
             if target.is_dir() {
                 session.cwd = target;
-                return Some(format!("📁 `{}`", session.cwd.display()));
+                return Some(format!("📁 _{}_", session.cwd.display()));
             }
         }
     }
@@ -161,7 +194,7 @@ fn apply_inline_env_or_cd(cmd: &str, session: &mut ShellSession) -> Option<Strin
         if let Some(t) = target {
             if let Ok(canon) = std::fs::canonicalize(&t) {
                 session.cwd = canon;
-                return Some(format!("📁 `{}`", session.cwd.display()));
+                return Some(format!("📁 _{}_", session.cwd.display()));
             }
             return Some(format!("cd gagal: direktori tidak ditemukan ({})", t.display()));
         }
@@ -176,7 +209,7 @@ fn apply_inline_env_or_cd(cmd: &str, session: &mut ShellSession) -> Option<Strin
         let val = v.trim().trim_matches(|c| matches!(c, '"' | '\''));
         if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             session.env.insert(key.to_owned(), val.to_owned());
-            return Some(format!("env diset: `{key}={val}`"));
+            return Some(format!("env diset: _{key}={val}_"));
         }
     }
 
@@ -184,22 +217,21 @@ fn apply_inline_env_or_cd(cmd: &str, session: &mut ShellSession) -> Option<Strin
         && !key.contains(' ')
     {
         session.env.remove(key.trim());
-        return Some(format!("env dihapus: `{}`", key.trim()));
+        return Some(format!("env dihapus: _{}_", key.trim()));
     }
 
     None
 }
 
 fn unix_shell_bin() -> &'static str {
-    if Command::new("which")
-        .arg("bash")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        "bash"
-    } else {
-        "sh"
-    }
+    static SHELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    SHELL.get_or_init(|| {
+        if Path::new("/bin/bash").is_file() || cel_core::find_binary("bash", "").is_some() {
+            "bash"
+        } else {
+            "sh"
+        }
+    })
 }
 
 #[cel_plugin(
@@ -229,9 +261,9 @@ fn handle_exec(ctx: &PluginContext) -> BotResult<()> {
                     &format!("{} --reset", ctx.command),
                 ],
                 &[
-                    &format!("Direktori aktif saat ini: `{cur}` (tersimpan antar perintah)."),
-                    "Mendukung `cd`, `export KEY=VAL`, `unset KEY`, pipe, `&&`, dan skrip multi-baris.",
-                    "Default timeout 120d (pakai `-t <detik>` hingga 600d, `-ps` untuk PowerShell di Windows).",
+                    &format!("Direktori aktif saat ini: _{cur}_ (tersimpan antar perintah)."),
+                    "Mendukung _cd_, _export KEY=VAL_, _unset KEY_, pipe, _&&_, dan skrip multi-baris.",
+                    "Default timeout 120d (pakai _-t <detik>_ hingga 600d, _-ps_ untuk PowerShell di Windows).",
                 ],
                 "Owner Persistent Shell",
             ));
@@ -240,7 +272,7 @@ fn handle_exec(ctx: &PluginContext) -> BotResult<()> {
             let mut guard = SHELL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
             guard.reset();
             return ctx.reply(messages::ok(&format!(
-                "Sesi shell direset ke direktori awal:\n> `{}`",
+                "Sesi shell direset ke direktori awal:\n> _{}_",
                 guard.cwd.display()
             )));
         }
@@ -249,6 +281,12 @@ fn handle_exec(ctx: &PluginContext) -> BotResult<()> {
             timeout,
             use_powershell,
         } => (cmd, timeout, use_powershell),
+    };
+
+    let cmd = if cfg!(unix) {
+        normalize_tree_cmd(&cmd)
+    } else {
+        cmd
     };
 
     let (cwd, env_snapshot) = {
@@ -325,7 +363,7 @@ fn handle_exec(ctx: &PluginContext) -> BotResult<()> {
     if combined.is_empty() {
         let active_dir = next_cwd.unwrap_or(cwd);
         return ctx.reply(messages::ok(&format!(
-            "`{}` (exit code: `{code}`)",
+            "_{}_ (exit code: _{code}_)",
             active_dir.display()
         )));
     }
@@ -379,5 +417,30 @@ mod tests {
         let (clean, dir) = strip_cwd_marker(out);
         assert_eq!(clean, "hello\nworld");
         assert_eq!(dir, Some(PathBuf::from("/home/bot/CelRust")));
+    }
+
+    #[test]
+    fn normalizes_tree_cmd_with_safe_defaults() {
+        assert_eq!(
+            normalize_tree_cmd("tree"),
+            "tree -L 2 -I 'target|.git|node_modules'"
+        );
+        assert_eq!(
+            normalize_tree_cmd("tree ~/celrs"),
+            "tree -L 2 -I 'target|.git|node_modules' ~/celrs"
+        );
+        assert_eq!(
+            normalize_tree_cmd("tree -L 4 ~/celrs"),
+            "tree -I 'target|.git|node_modules' -L 4 ~/celrs"
+        );
+        assert_eq!(
+            normalize_tree_cmd("tree -L 3 -I 'vendor' ~/celrs"),
+            "tree -L 3 -I 'vendor' ~/celrs"
+        );
+        assert_eq!(
+            normalize_tree_cmd("tree ~/celrs | head -n 20"),
+            "tree -L 2 -I 'target|.git|node_modules' ~/celrs | head -n 20"
+        );
+        assert_eq!(normalize_tree_cmd("treehouse"), "treehouse");
     }
 }

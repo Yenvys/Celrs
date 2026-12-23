@@ -8,10 +8,9 @@ use crate::threads_watch::{ClaudeReferralHit, extract_claude_referrals};
 use cel_plugin_api::{BotError, BotResult};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 const X_SEARCH_URL: &str = "https://x.com/search?q=https%3A%2F%2Fclaude.ai%2Freferral%2F&f=live";
 const LIGHTPANDA_TIMEOUT: Duration = Duration::from_secs(25);
@@ -134,6 +133,14 @@ fn commit_refreshed_cookie_jar(jar_tmp: &Path, cookie_path: &Path) {
     }
 }
 
+struct JarGuard(PathBuf);
+
+impl Drop for JarGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHit>> {
     let (Some(auth_token), Some(ct0), Some(bin)) = (
         env_non_empty("X_AUTH_TOKEN"),
@@ -144,78 +151,34 @@ pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHi
     };
 
     let cookie_path = ensure_cookie_file(data_dir, &auth_token, &ct0)?;
-    let jar_tmp = data_dir.join("x_cookies.jar.tmp");
-    let _ = fs::remove_file(&jar_tmp);
+    let jar_guard = JarGuard(data_dir.join("x_cookies.jar.tmp"));
+    let _ = fs::remove_file(&jar_guard.0);
 
-    let mut child = Command::new(bin)
-        .args([
-            "fetch",
-            "--cookie",
-            &cookie_path.to_string_lossy(),
-            "--cookie-jar",
-            &jar_tmp.to_string_lossy(),
-            "--dump",
-            "html",
-            "--wait-until",
-            "networkalmostidle",
-            "--wait-ms",
-            "8000",
-            "--log-level",
-            "error",
-            X_SEARCH_URL,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| BotError::Download(format!("gagal menjalankan lightpanda: {e}")))?;
-
-    let mut stdout_handle = child.stdout.take();
-    let mut stderr_handle = child.stderr.take();
-    let started = Instant::now();
-    let mut timed_out = false;
-
-    let (stdout_buf, stderr_buf, status) = std::thread::scope(|scope| {
-        let out_t = scope.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut out) = stdout_handle {
-                let _ = out.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_t = scope.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut err) = stderr_handle {
-                let _ = err.read_to_end(&mut buf);
-            }
-            buf
-        });
-
-        let status = loop {
-            if let Some(st) = child.try_wait().ok().flatten() {
-                break Some(st);
-            }
-            if started.elapsed() >= LIGHTPANDA_TIMEOUT {
-                timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-
-        (
-            out_t.join().unwrap_or_default(),
-            err_t.join().unwrap_or_default(),
-            status,
-        )
-    });
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "fetch",
+        "--cookie",
+        &cookie_path.to_string_lossy(),
+        "--cookie-jar",
+        &jar_guard.0.to_string_lossy(),
+        "--dump",
+        "html",
+        "--wait-until",
+        "networkalmostidle",
+        "--wait-ms",
+        "8000",
+        "--log-level",
+        "error",
+        X_SEARCH_URL,
+    ]);
+    let (stdout_buf, stderr_buf, status, timed_out) =
+        cel_core::run_command_with_timeout(cmd, LIGHTPANDA_TIMEOUT)
+            .map_err(|e| BotError::Download(format!("gagal menjalankan lightpanda: {e}")))?;
 
     if timed_out {
-        let _ = fs::remove_file(&jar_tmp);
         return Err(BotError::Download("lightpanda X search timeout".to_owned()));
     }
     if !status.is_some_and(|s| s.success()) {
-        let _ = fs::remove_file(&jar_tmp);
         let err_txt = String::from_utf8_lossy(&stderr_buf);
         let short: String = err_txt.trim().chars().take(180).collect();
         return Err(BotError::Download(format!(
@@ -225,13 +188,12 @@ pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHi
 
     let html = String::from_utf8_lossy(&stdout_buf);
     if html.contains("jf/onboarding/web") || html.contains("Continue with phone") {
-        let _ = fs::remove_file(&jar_tmp);
         return Err(BotError::Download(
             "sesi cookie X tidak valid / perlu login ulang (X_AUTH_TOKEN & X_CT0)".to_owned(),
         ));
     }
 
-    commit_refreshed_cookie_jar(&jar_tmp, &cookie_path);
+    commit_refreshed_cookie_jar(&jar_guard.0, &cookie_path);
     Ok(parse_x_search_html(&html, true))
 }
 

@@ -75,12 +75,7 @@ pub fn get_quota_summary() -> BotResult<String> {
     ))
 }
 
-pub fn convert_input(
-    bytes: Option<&[u8]>,
-    source_url: Option<&str>,
-    filename: &str,
-    out_format: &str,
-) -> BotResult<(Vec<u8>, String)> {
+fn validate_output_format(out_format: &str) -> BotResult<String> {
     let clean_fmt = out_format
         .trim()
         .trim_start_matches('.')
@@ -90,6 +85,16 @@ pub fn convert_input(
             "format tujuan konversi tidak valid".to_owned(),
         ));
     }
+    Ok(clean_fmt)
+}
+
+pub fn convert_input(
+    bytes: Option<&[u8]>,
+    source_url: Option<&str>,
+    filename: &str,
+    out_format: &str,
+) -> BotResult<(Vec<u8>, String)> {
+    let clean_fmt = validate_output_format(out_format)?;
 
     let s = open_session()?;
     let session_id = s.settings["session_id"]
@@ -197,8 +202,8 @@ pub fn convert_input(
         ],
     )?;
 
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(90) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
         let status_res = get_text(
             &format!("{BASE_URL}/process/{}", percent_encode(&file_id)),
             &[
@@ -231,10 +236,26 @@ pub fn convert_input(
                 return Err(BotError::PluginExec(err_msg.to_owned()));
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        std::thread::sleep(rem.min(Duration::from_secs(2)));
     }
 
     Err(BotError::PluginExec(
         "timeout menunggu hasil Convertio".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_output_format;
+
+    #[test]
+    fn validates_convertio_output_format() {
+        assert_eq!(validate_output_format(".DOCX").unwrap(), "docx");
+        assert!(validate_output_format("../sh").is_err());
+        assert!(validate_output_format("").is_err());
+    }
 }

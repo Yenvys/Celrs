@@ -53,34 +53,43 @@ fn spec_needs_media(spec: &str) -> bool {
         "toogg", "tovn", "toimg", "tojpg", "towebp", "tosticker", "totxt", "tourl",
         "fotolive", "livephoto", "blur", "pixel", "8bit", "sketsa", "sketch", "gray",
         "invert", "mirror", "rotate", "compress", "kompres", "mute", "trim", "cut",
-        "bass", "slow", "nightcore", "reverse"
+        "bass", "slow", "nightcore", "reverse",
+        "duotone", "vintage", "sepia", "vignette", "noise", "grain", "glitch",
+        "halftone", "cartoon", "oilpaint", "tiltshift", "colorsplash", "coloring",
+        "circle", "rounded", "border", "resize", "pasfoto", "split", "iggrid",
+        "collage", "merge", "ascii", "palette", "stego", "pdfimg", "pdfextract",
+        "avif", "tiff", "ico"
     ],
     category = "tools",
     usage = "<opsi/format> (reply/kirim media)",
-    description = "Konversi lengkap media, dokumen (PDF/Convertio), efek foto/audio, kompres, trim, tourl, & Live Photo"
+    description = "Konversi lengkap media, format khusus, efek foto/audio, preset resize, split/collage, ASCII, palette, stego & PDF"
 )]
 fn handle_convert(ctx: &PluginContext) -> BotResult<()> {
-    let has_media = ctx.msg.has_media || ctx.msg.quoted.as_ref().is_some_and(|q| q.has_media);
+    let has_media = ctx.msg.has_media
+        || ctx
+            .msg
+            .quoted
+            .as_ref()
+            .is_some_and(|q| q.has_media || q.is_album);
     let Some(spec) = build_convert_spec(&ctx.command, &ctx.query) else {
         return ctx.reply(messages::format_usage(
             &ctx.prefix,
             &format!("{} <opsi/format>", ctx.command),
             &[
-                &format!("{} -toimg", ctx.command),
-                &format!("{} -tomp3", ctx.command),
-                &format!("{} -blur 25", ctx.command),
-                &format!("{} -trim 00:05 00:20", ctx.command),
-                &format!("{} -topdf https://example.com", ctx.command),
-                &format!("{} -tourl", ctx.command),
-                &format!("{} docx", ctx.command),
+                &format!("{} -toimg | -tomp3 | -avif | -ico | -tiff", ctx.command),
+                &format!("{} -compress 100kb | -resize pasfoto3x4", ctx.command),
+                &format!("{} -split 3x3 | -collage (reply album)", ctx.command),
+                &format!("{} -duotone | -glitch | -circle | -border 24", ctx.command),
+                &format!("{} -ascii | -palette | -stego encode rahasia", ctx.command),
+                &format!("{} -pdfimg | -topdf https://example.com", ctx.command),
             ],
             &[
-                "*Media:* `-toimg`, `-tojpg`, `-towebp`, `-tomp4`, `-togif`, `-mute`, `-trim`, `-compress`",
-                "*Audio:* `-tomp3`, `-towav`, `-toogg`, `-tovn`, `-flac`, `-m4a`, `-bass`, `-slow`, `-nightcore`, `-reverse`",
-                "*Efek Foto:* `-blur`, `-pixel`, `-8bit`, `-sketsa [warna]`, `-gray`, `-invert`, `-mirror`, `-rotate`, `-fotolive`",
-                "*Dokumen:* `-topdf [url]`, `-totxt`, `-tourl`, `<fmt>` (Convertio), `quota` (tambah `-doc` utk dokumen)",
+                "*Media & Format:* _toimg_, _tojpg_, _towebp_, _tomp4_, _togif_, _avif_, _tiff_, _ico_, _heic_/_svg_/_psd_, _mute_, _trim_, _compress [kb/mb]_",
+                "*Audio:* _tomp3_, _towav_, _toogg_, _tovn_, _bass_, _slow_, _nightcore_, _reverse_",
+                "*Efek & Bentuk:* _blur_, _pixel_, _8bit_, _sketsa_, _gray_, _invert_, _mirror_, _rotate_, _duotone_, _vintage_, _vignette_, _noise_, _glitch_, _halftone_, _cartoon_, _oilpaint_, _tiltshift_, _colorsplash_, _coloring_, _circle_, _rounded_, _border_",
+                "*Layout & Util:* _resize <WxH|preset>_, _split <CxR>_, _collage_, _ascii_, _palette_, _stego_, _pdfimg_, _pdfextract_, _topdf_, _totxt_, _tourl_",
             ],
-            "Konversi Media, Dokumen & Efek",
+            "Konversi Media, Efek & Utilitas Gambar",
         ));
     };
 

@@ -310,6 +310,7 @@ dependencies = [
 name = "cel-wa"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cel-core",
  "cel-plugin-api",
  "cel-router",
@@ -318,6 +319,7 @@ dependencies = [
  "diesel",
  "rand",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "ureq",
@@ -391,6 +393,12 @@ checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
 ]
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "cpubits"
@@ -548,6 +556,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
+ "const-oid",
  "crypto-common",
  "ctutils",
 ]

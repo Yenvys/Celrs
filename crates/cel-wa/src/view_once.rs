@@ -48,6 +48,8 @@ struct RvoStore {
     by_sha: HashMap<Vec<u8>, StoredViewOnce>,
     by_thumb: HashMap<u64, StoredViewOnce>,
     order_id: VecDeque<String>,
+    order_sha: VecDeque<Vec<u8>>,
+    order_thumb: VecDeque<u64>,
     unavailable_ids: HashSet<String>,
     unavailable_order: VecDeque<String>,
 }
@@ -148,18 +150,29 @@ pub fn record_view_once_snapshot(ctx: &MessageContext) {
             && !s.is_empty()
             && !is_all_zero_32(Some(&s))
         {
-            if store.by_sha.len() >= MAX_RVO_STORE {
-                store.by_sha.clear();
+            if !store.by_sha.contains_key(&s) {
+                store.order_sha.push_back(s.clone());
+                if store.order_sha.len() > MAX_RVO_STORE
+                    && let Some(old) = store.order_sha.pop_front()
+                {
+                    store.by_sha.remove(&old);
+                }
             }
             store.by_sha.insert(s, stored.clone());
         }
         if let Some(t) = thumb
             && !t.is_empty()
         {
-            if store.by_thumb.len() >= MAX_RVO_STORE {
-                store.by_thumb.clear();
+            let h = hash_bytes(&t);
+            if !store.by_thumb.contains_key(&h) {
+                store.order_thumb.push_back(h);
+                if store.order_thumb.len() > MAX_RVO_STORE
+                    && let Some(old) = store.order_thumb.pop_front()
+                {
+                    store.by_thumb.remove(&old);
+                }
             }
-            store.by_thumb.insert(hash_bytes(&t), stored);
+            store.by_thumb.insert(h, stored);
         }
     }
 }

@@ -39,12 +39,24 @@ const ctx = {
 });
 "#;
 
-fn has_bin(name: &str) -> bool {
-    let checker = if cfg!(windows) { "where" } else { "which" };
-    Command::new(checker)
-        .arg(name)
-        .output()
-        .is_ok_and(|o| o.status.success())
+fn cached_runtime(name: &'static str, slot: &'static std::sync::OnceLock<Option<String>>) -> Option<&'static str> {
+    slot.get_or_init(|| cel_core::find_binary(name, "")).as_deref()
+}
+
+fn eval_runtime() -> Option<(&'static str, &'static str)> {
+    static NODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static PY3: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if cached_runtime("node", &NODE).is_some() {
+        return Some(("node", "-e"));
+    }
+    if cached_runtime("python3", &PY3).is_some() {
+        return Some(("python3", "-c"));
+    }
+    if cached_runtime("python", &PY).is_some() {
+        return Some(("python", "-c"));
+    }
+    None
 }
 
 #[cel_plugin(
@@ -70,19 +82,22 @@ fn handle_eval(ctx: &PluginContext) -> BotResult<()> {
         ));
     }
 
-    let mut command = if has_bin("node") {
-        let mut c = Command::new("node");
-        c.args(["-e", NODE_HARNESS]);
-        c
-    } else if has_bin("python3") || has_bin("python") {
-        let py = if has_bin("python3") { "python3" } else { "python" };
-        let mut c = Command::new(py);
-        c.args(["-c", code]);
-        c
-    } else {
-        return ctx.reply(messages::warn(
-            "Runtime `node` atau `python` tidak ditemukan di host untuk `.eval`.",
-        ));
+    let mut command = match eval_runtime() {
+        Some(("node", flag)) => {
+            let mut c = Command::new("node");
+            c.args([flag, NODE_HARNESS]);
+            c
+        }
+        Some((py, flag)) => {
+            let mut c = Command::new(py);
+            c.args([flag, code]);
+            c
+        }
+        None => {
+            return ctx.reply(messages::warn(
+                "Runtime _node_ atau _python_ tidak ditemukan di host untuk _.eval_.",
+            ));
+        }
     };
 
     let quoted_body = ctx
@@ -105,7 +120,7 @@ fn handle_eval(ctx: &PluginContext) -> BotResult<()> {
     let (stdout_buf, stderr_buf, _, timed_out) = run_command_with_timeout(command, EVAL_TIMEOUT)?;
     if timed_out {
         return ctx.reply(messages::warn(
-            "Eksekusi `.eval` dihentikan karena melebihi batas waktu 15 detik.",
+            "Eksekusi _.eval_ dihentikan karena melebihi batas waktu 15 detik.",
         ));
     }
 
@@ -126,4 +141,14 @@ fn handle_eval(ctx: &PluginContext) -> BotResult<()> {
     }
 
     reply_chunked(ctx, &output, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NODE_HARNESS;
+
+    #[test]
+    fn node_harness_keeps_valid_template_literal() {
+        assert!(NODE_HARNESS.contains("eval(`(async () => { ${code} })()`)"));
+    }
 }

@@ -2,7 +2,7 @@
 
 use cel_core::normalize_digits;
 use cel_router::sanitize_display_text;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use whatsapp_rust::prelude::{Client, Jid};
@@ -17,8 +17,8 @@ struct CachedSubject {
     fetched_at: Instant,
 }
 
-static GROUP_SUBJECTS: LazyLock<Mutex<HashMap<String, CachedSubject>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static GROUP_SUBJECTS: LazyLock<Mutex<(HashMap<String, CachedSubject>, VecDeque<String>)>> =
+    LazyLock::new(|| Mutex::new((HashMap::new(), VecDeque::new())));
 
 pub(crate) fn note_group_subject(group_jid: &str, subject: Option<&str>) {
     let Some(clean) = subject
@@ -28,12 +28,19 @@ pub(crate) fn note_group_subject(group_jid: &str, subject: Option<&str>) {
         return;
     };
     let now = Instant::now();
-    let mut map = GROUP_SUBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= MAX_GROUPS && !map.contains_key(group_jid) {
+    let mut guard = GROUP_SUBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (map, order) = &mut *guard;
+    if !map.contains_key(group_jid) {
         map.retain(|_, v| now.saturating_duration_since(v.fetched_at) < SUBJECT_TTL);
-        if map.len() >= MAX_GROUPS {
-            map.clear();
+        order.retain(|k| map.contains_key(k));
+        while map.len() >= MAX_GROUPS {
+            if let Some(old) = order.pop_front() {
+                map.remove(&old);
+            } else {
+                break;
+            }
         }
+        order.push_back(group_jid.to_owned());
     }
     map.insert(
         group_jid.to_owned(),
@@ -46,8 +53,8 @@ pub(crate) fn note_group_subject(group_jid: &str, subject: Option<&str>) {
 
 fn cached_group_subject(group_jid: &str) -> Option<String> {
     let now = Instant::now();
-    let map = GROUP_SUBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.get(group_jid)?;
+    let guard = GROUP_SUBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.0.get(group_jid)?;
     if now.saturating_duration_since(entry.fetched_at) >= SUBJECT_TTL {
         return None;
     }
@@ -144,6 +151,7 @@ impl RosterCache {
         GROUP_SUBJECTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .0
             .remove(group_jid);
     }
 }

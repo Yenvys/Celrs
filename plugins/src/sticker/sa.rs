@@ -25,7 +25,7 @@ fn handle_sa(ctx: &PluginContext) -> BotResult<()> {
             ],
             &[
                 "Jika mengirim foto, bot membuka sesi 60 detik untuk membalas audio/voice note (maks. 36 detik).",
-                "Reply stiker dengan `pack|author` langsung mengganti watermark stiker (audio stiker ikut dipertahankan).",
+                "Reply stiker dengan _pack|author_ langsung mengganti watermark stiker (audio stiker ikut dipertahankan).",
             ],
             "Pembuat & Watermark Audio Sticker",
         ));

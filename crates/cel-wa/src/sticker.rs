@@ -11,7 +11,7 @@ use crate::media_ops::{
 use crate::serializer::extract_text_body;
 use crate::throttle::SendThrottle;
 use cel_plugin_api::{BotError, BotResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
@@ -41,8 +41,8 @@ struct AudioStickerSession {
 static AUDIO_SESSIONS: LazyLock<Mutex<HashMap<String, AudioStickerSession>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static PUSH_NAMES: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PUSH_NAMES: LazyLock<Mutex<(HashMap<String, String>, VecDeque<String>)>> =
+    LazyLock::new(|| Mutex::new((HashMap::new(), VecDeque::new())));
 
 pub fn session_key(chat_jid: &str, sender_key: &str) -> String {
     format!("{chat_jid}:{sender_key}")
@@ -53,15 +53,22 @@ fn store_push_name(key: &str, name: &str) {
     if key.is_empty() || clean.is_empty() {
         return;
     }
-    let mut map = PUSH_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= MAX_PUSH_NAME_CACHE && !map.contains_key(key) {
-        map.clear();
+    let mut guard = PUSH_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let (map, order) = &mut *guard;
+    if !map.contains_key(key) {
+        order.push_back(key.to_owned());
+        if order.len() > MAX_PUSH_NAME_CACHE
+            && let Some(old) = order.pop_front()
+        {
+            map.remove(&old);
+        }
     }
     map.insert(key.to_owned(), clean.to_owned());
 }
 
 fn lookup_push_name(jid: &str, num: &str) -> Option<String> {
-    let map = PUSH_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = PUSH_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = &guard.0;
     if !num.is_empty()
         && let Some(n) = map.get(num)
     {
@@ -284,7 +291,7 @@ fn ogg_opus_duration_secs(bytes: &[u8]) -> u32 {
     ((bytes.len() / 6000) as u32).clamp(1, MAX_AUDIO_STICKER_SECS)
 }
 
-fn encode_sticker_webp(media: &IncomingMedia, crop: bool) -> BotResult<(Vec<u8>, bool)> {
+pub(crate) fn encode_sticker_webp(media: &IncomingMedia, crop: bool) -> BotResult<(Vec<u8>, bool)> {
     if media.kind == SourceKind::Sticker && !crop {
         return Ok((media.bytes.clone(), media.is_animated));
     }
@@ -676,6 +683,17 @@ pub async fn make_sticker_and_send(
     if let Some(res) = try_rename_target_sticker(msg_ctx, throttle, ban, opts).await {
         return res;
     }
+    if let Some(res) = crate::sticker_pack::try_make_sticker_pack_from_quoted_album(
+        msg_ctx,
+        throttle,
+        ban,
+        opts,
+        default_pack,
+    )
+    .await
+    {
+        return res;
+    }
 
     let media = download_target_media(msg_ctx).await?;
     let (pack, author) = parse_watermark_split(opts)
@@ -773,7 +791,7 @@ pub async fn make_sticker_audio_and_send(
                 "♯ *SESI AUDIO STICKER*\n\
                  > Media visual siap digunakan.\n\
                  > Sekarang *reply/kirim audio atau voice note* dalam 60 detik (maks. 36 detik).\n\
-                 > _Ketik `.sa batal` untuk membatalkan._"
+                 > _Ketik .sa batal untuk membatalkan._"
                     .to_owned(),
             ))
         }
@@ -1272,7 +1290,7 @@ pub async fn make_quote_chat_and_send(
 
         if custom.is_empty() && preview.is_none() {
             return Err(BotError::PluginExec(
-                "kirim `.qc <teks>` atau reply pesan apa saja dengan `.qc`".to_owned(),
+                "kirim _.qc <teks>_ atau reply pesan apa saja dengan _.qc_".to_owned(),
             ));
         }
 
@@ -1405,7 +1423,7 @@ pub async fn make_sticker_meme_and_send(
 
     let Some((top, bottom)) = parse_meme_split(raw_text) else {
         return Err(BotError::PluginExec(
-            "masukkan teks meme, misal: `.sm atas | bawah`".to_owned(),
+            "masukkan teks meme, misal: _.sm atas | bawah_".to_owned(),
         ));
     };
 

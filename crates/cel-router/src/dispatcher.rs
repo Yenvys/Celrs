@@ -54,7 +54,7 @@ pub fn dispatch(
             && let Some(best) = suggest_command(&parsed.command, msg.caller.is_owner)
         {
             let _ = actions.reply_text(&messages::warn(&format!(
-                "Perintah `{}{}` tidak dikenal. Mungkin maksudmu: `{}{best}`?",
+                "Perintah _{}{}_ tidak dikenal. Mungkin maksudmu: _{}{best}_?",
                 parsed.prefix, parsed.command, parsed.prefix
             )));
         }

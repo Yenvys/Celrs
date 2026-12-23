@@ -42,7 +42,8 @@ fn extract_json_string_field(html: &str, key: &str) -> Option<String> {
             continue;
         }
         if ch == '"' {
-            let decoded = unescape_html_and_json_url(&out);
+            let decoded = serde_json::from_str::<String>(&format!("\"{out}\""))
+                .unwrap_or_else(|_| unescape_html_and_json_url(&out));
             return decoded.starts_with("http").then_some(decoded);
         }
         out.push(ch);

@@ -10,13 +10,13 @@ use crate::threads_watch;
 use crate::throttle::SendThrottle;
 use crate::view_once;
 use crate::x_watch;
-use cel_core::{BotConfig, LoginMethod, collect_stats, normalize_phone_digits, redact_log};
+use cel_core::{BotConfig, LoginMethod, collect_stats, normalize_phone_digits, redact_log, unix_now_secs as now_secs};
 use cel_store::RuntimeState;
 use cel_types::{LogoutReason, ShutdownReason};
 use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use whatsapp_rust::pair_code::PairCodeOptions;
@@ -25,25 +25,73 @@ use whatsapp_rust::wacore::store::traits::{Backend, DeviceStore, ProtocolStore};
 use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event, UnavailableType};
 
 const MAINTENANCE_INTERVAL_SECS: u64 = 600;
+const CACHE_TTL_SECS: u64 = 2 * 3600;
 const WATCHDOG_INTERVAL_SECS: u64 = 300;
 const WATCHDOG_COOLDOWN_SECS: u64 = 1800;
 const CLAUDE_WATCH_INTERVAL_SECS: u64 = 60;
 pub const CLAUDE_WATCH_TARGET_JID: &str = "120363414081933691@g.us";
 const TC_RETENTION_SECS: i64 = 7 * 86_400;
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+fn prune_stale_temp_files(max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("cel_") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if let Ok(age) = now.duration_since(modified)
+            && age >= max_age
+        {
+            // Keep active/recent bg job logs for 24h so long commands don't lose stdout.
+            if name_str.starts_with("cel_bg_") && age < Duration::from_secs(24 * 3600) {
+                continue;
+            }
+            let removed_ok = if meta.is_file() {
+                fs::remove_file(entry.path()).is_ok()
+            } else if meta.is_dir() && name_str.starts_with("cel_pdfout_") {
+                fs::remove_dir_all(entry.path()).is_ok()
+            } else {
+                false
+            };
+            if removed_ok {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 fn spawn_maintenance(store: Arc<SqliteStore>, db_path: String) -> JoinHandle<()> {
     tokio::spawn(async move {
         let period = Duration::from_secs(MAINTENANCE_INTERVAL_SECS);
+        let cache_ttl = Duration::from_secs(CACHE_TTL_SECS);
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             ticker.tick().await;
+            let albums_pruned = crate::sticker_pack::prune_expired_albums(cache_ttl);
+            let tmp_pruned = tokio::task::spawn_blocking(move || prune_stale_temp_files(cache_ttl))
+                .await
+                .unwrap_or(0);
+            if albums_pruned > 0 || tmp_pruned > 0 {
+                tracing::info!(
+                    albums_pruned,
+                    tmp_pruned,
+                    "auto-clear cache (>2 jam) selesai."
+                );
+            }
             let cutoff = now_secs().saturating_sub(TC_RETENTION_SECS);
             if let Ok(n) = store.delete_expired_tc_tokens(cutoff, cutoff).await
                 && n > 0
@@ -186,7 +234,7 @@ fn spawn_vps_watchdog(
                     }
                     seen_ssh.push(hit.clone());
                     let short: String = hit.chars().take(140).collect();
-                    lines.push(format!("> • SSH Login: `{short}`"));
+                    lines.push(format!("> • SSH Login: _{short}_"));
                 }
             }
             if lines.is_empty() {
@@ -254,13 +302,37 @@ fn spawn_claude_watcher(
         let period = Duration::from_secs(CLAUDE_WATCH_INTERVAL_SECS);
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut threads_fails: u32 = 0;
+        let mut threads_skip: u32 = 0;
+        let mut x_fails: u32 = 0;
+        let mut x_skip: u32 = 0;
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
-                _ = wake.notified() => {}
+                _ = wake.notified() => {
+                    threads_skip = 0;
+                    x_skip = 0;
+                }
             }
             if !state.claude_watch() || client.pn().is_none() {
+                continue;
+            }
+
+            let try_threads = if threads_skip > 0 {
+                threads_skip -= 1;
+                false
+            } else {
+                true
+            };
+            let try_x = x_watch::is_configured()
+                && if x_skip > 0 {
+                    x_skip -= 1;
+                    false
+                } else {
+                    true
+                };
+            if !try_threads && !try_x {
                 continue;
             }
 
@@ -268,38 +340,72 @@ fn spawn_claude_watcher(
             let res = tokio::task::spawn_blocking(move || {
                 let mut combined: Vec<(&'static str, threads_watch::ClaudeReferralHit)> =
                     Vec::new();
-                match threads_watch::fetch_recent_referrals() {
-                    Ok(items) => {
-                        for h in items {
-                            combined.push(("Threads", h));
+                let mut threads_ok: Option<bool> = None;
+                let mut x_ok: Option<bool> = None;
+                if try_threads {
+                    match threads_watch::fetch_recent_referrals() {
+                        Ok(items) => {
+                            threads_ok = Some(true);
+                            for h in items {
+                                combined.push(("Threads", h));
+                            }
+                        }
+                        Err(err) => {
+                            threads_ok = Some(false);
+                            tracing::warn!(error = %err, "rfr Threads scrape gagal");
                         }
                     }
-                    Err(err) => tracing::warn!(error = %err, "rfr Threads scrape gagal"),
                 }
-                if x_watch::is_configured() {
+                if try_x {
                     match x_watch::fetch_recent_referrals(&data_dir) {
                         Ok(items) => {
+                            x_ok = Some(true);
                             for h in items {
                                 combined.push(("X", h));
                             }
                         }
-                        Err(err) => tracing::warn!(error = %err, "rfr X (Lightpanda) scrape gagal"),
+                        Err(err) => {
+                            x_ok = Some(false);
+                            tracing::warn!(error = %err, "rfr X (Lightpanda) scrape gagal");
+                        }
                     }
                 }
                 combined.sort_by(|a, b| b.1.taken_at.cmp(&a.1.taken_at));
                 let mut dedup_urls = std::collections::HashSet::new();
                 combined.retain(|(_, h)| dedup_urls.insert(h.referral_url.clone()));
-                combined
+                (combined, threads_ok, x_ok)
             })
             .await;
 
-            let hits = match res {
+            let (hits, threads_ok, x_ok) = match res {
                 Ok(h) => h,
                 Err(err) => {
                     tracing::warn!(error = %err, "claude_watch task gagal");
                     continue;
                 }
             };
+            match threads_ok {
+                Some(true) => threads_fails = 0,
+                Some(false) => {
+                    threads_fails += 1;
+                    if threads_fails >= 3 {
+                        threads_skip = 5;
+                        tracing::warn!("rfr Threads backoff 5 menit setelah {threads_fails} gagal beruntun");
+                    }
+                }
+                None => {}
+            }
+            match x_ok {
+                Some(true) => x_fails = 0,
+                Some(false) => {
+                    x_fails += 1;
+                    if x_fails >= 3 {
+                        x_skip = 5;
+                        tracing::warn!("rfr X backoff 5 menit setelah {x_fails} gagal beruntun");
+                    }
+                }
+                None => {}
+            }
             if hits.is_empty() {
                 continue;
             }
@@ -448,7 +554,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                     }
                     Event::ClientOutdated(_) => {
                         tracing::error!("Versi WhatsApp Web kedaluwarsa (405 ClientOutdated)");
-                        *ev_term.lock().unwrap() = Some(ShutdownReason::Fatal(
+                        *ev_term.lock().unwrap_or_else(|e| e.into_inner()) = Some(ShutdownReason::Fatal(
                             "versi WhatsApp Web kedaluwarsa (405 ClientOutdated)".to_owned(),
                         ));
                         ev_notify.notify_one();
@@ -461,20 +567,20 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                         );
                         match cf.reason {
                             ConnectFailureReason::AccountLocked => {
-                                *ev_term.lock().unwrap() = Some(ShutdownReason::Fatal(
+                                *ev_term.lock().unwrap_or_else(|e| e.into_inner()) = Some(ShutdownReason::Fatal(
                                     "akun dikunci WhatsApp (403 AccountLocked)".to_owned(),
                                 ));
                                 ev_notify.notify_one();
                             }
                             ConnectFailureReason::ClientOutdated => {
-                                *ev_term.lock().unwrap() = Some(ShutdownReason::Fatal(
+                                *ev_term.lock().unwrap_or_else(|e| e.into_inner()) = Some(ShutdownReason::Fatal(
                                     "versi WhatsApp Web kedaluwarsa (405 ClientOutdated)"
                                         .to_owned(),
                                 ));
                                 ev_notify.notify_one();
                             }
                             ConnectFailureReason::LoggedOut => {
-                                *ev_term.lock().unwrap() =
+                                *ev_term.lock().unwrap_or_else(|e| e.into_inner()) =
                                     Some(ShutdownReason::LoggedOut(LogoutReason::DeviceUnpaired));
                                 ev_notify.notify_one();
                             }
@@ -533,7 +639,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                             _ => LogoutReason::StreamError(401),
                         };
                         tracing::error!("Sesi WhatsApp logout: {why}");
-                        *ev_term.lock().unwrap() = Some(ShutdownReason::LoggedOut(why));
+                        *ev_term.lock().unwrap_or_else(|e| e.into_inner()) = Some(ShutdownReason::LoggedOut(why));
                         ev_notify.notify_one();
                     }
                     _ => {}
@@ -574,6 +680,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                     }
 
                     view_once::record_view_once_snapshot(&ctx);
+                    crate::sticker_pack::record_incoming_album_child(&chat_str, &ctx.message);
                     view_once::capture_if_spyrvo(&ctx, &cfg, &state, &ban, &throttle).await;
 
                     if defender::is_backlog_message(
@@ -657,7 +764,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
         _ = shutdown_notify.notified() => {
             terminal_reason
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .unwrap_or(ShutdownReason::LoggedOut(LogoutReason::DeviceUnpaired))
         }

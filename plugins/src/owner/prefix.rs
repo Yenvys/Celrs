@@ -3,13 +3,13 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 
 fn format_active_prefixes(prefixes: &[String], no_prefix: bool) -> String {
     if prefixes.is_empty() {
-        return "`none` (tanpa prefix)".to_owned();
+        return "_none_ (tanpa prefix)".to_owned();
     }
     let joined = prefixes.join(" ");
     if no_prefix {
-        format!("`{joined}` + tanpa prefix")
+        format!("_{joined}_ + tanpa prefix")
     } else {
-        format!("`{joined}`")
+        format!("_{joined}_")
     }
 }
 
@@ -48,7 +48,7 @@ fn handle_prefix(ctx: &PluginContext) -> BotResult<()> {
             ctx.actions.set_prefix_config(Some(Vec::new()), Some(true))?;
             let _ = ctx.react("✅");
             ctx.reply(messages::ok(
-                "Prefix diubah ke `none` — kirim command langsung tanpa prefix (misal `menu`, `ping`, `s`).",
+                "Prefix diubah ke _none_ — kirim command langsung tanpa prefix (misal _menu_, _ping_, _s_).",
             ))
         }
         "reset" | "default" => {
@@ -56,7 +56,7 @@ fn handle_prefix(ctx: &PluginContext) -> BotResult<()> {
             let _ = ctx.react("✅");
             let (prefixes, no_prefix) = ctx.actions.prefix_config();
             ctx.reply(messages::ok(&format!(
-                "Prefix dikembalikan ke `.env`: {}",
+                "Prefix dikembalikan ke _.env_: {}",
                 format_active_prefixes(&prefixes, no_prefix)
             )))
         }
@@ -95,11 +95,11 @@ mod tests {
 
     #[test]
     fn formats_none_and_symbol_prefixes() {
-        assert_eq!(format_active_prefixes(&[], true), "`none` (tanpa prefix)");
-        assert_eq!(format_active_prefixes(&[".".to_owned()], false), "`.`");
+        assert_eq!(format_active_prefixes(&[], true), "_none_ (tanpa prefix)");
+        assert_eq!(format_active_prefixes(&[".".to_owned()], false), "_._");
         assert_eq!(
             format_active_prefixes(&[".".to_owned(), "!".to_owned()], true),
-            "`. !` + tanpa prefix"
+            "_. !_ + tanpa prefix"
         );
     }
 }

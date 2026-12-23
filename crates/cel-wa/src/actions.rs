@@ -2,7 +2,6 @@ use crate::ban::BanState;
 use crate::defender::DefenseRuntime;
 use crate::downloader;
 use crate::media_ops;
-use crate::search;
 use crate::session_cleanup;
 use crate::sticker;
 use crate::throttle::SendThrottle;
@@ -10,14 +9,13 @@ use crate::view_once;
 use cel_core::{BotConfig, normalize_digits};
 use cel_plugin_api::{
     BotActions, BotError, BotMode, BotResult, DefenseConfig, DefenseStatus, DownloadTarget,
-    RuntimeSnapshot, SearchResultItem, SpyRvoStatus,
+    RuntimeSnapshot, SpyRvoStatus,
 };
 use cel_store::RuntimeState;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
-use whatsapp_rust::RevokeType;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -217,45 +215,6 @@ impl BotActions for WaBotActions {
         Ok(report.total())
     }
 
-    fn revoke_quoted(&self) -> BotResult<()> {
-        let chat = self.msg_ctx.info.source.chat.to_string();
-        self.ensure_send_allowed(&chat)?;
-        let ci = self
-            .msg_ctx
-            .message
-            .context_info()
-            .ok_or_else(|| BotError::WhatsApp("tidak ada pesan yang di-reply".to_owned()))?;
-        let target_id = ci
-            .stanza_id
-            .clone()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| BotError::WhatsApp("ID pesan target kosong".to_owned()))?;
-
-        let own = own_numbers(&self.msg_ctx.client);
-        let participant_raw = ci.participant.as_deref().unwrap_or("");
-        let participant_num = normalize_digits(participant_raw);
-        let is_own = participant_raw.is_empty()
-            || (!participant_num.is_empty() && own.iter().any(|n| n == &participant_num));
-
-        let revoke_type = if is_own || !self.msg_ctx.info.source.is_group {
-            RevokeType::Sender
-        } else {
-            let original_sender: Jid = participant_raw.parse().map_err(|e| {
-                BotError::WhatsApp(format!("JID pengirim target tidak valid: {e}"))
-            })?;
-            RevokeType::Admin { original_sender }
-        };
-
-        self.block_on(async {
-            self.throttle.wait(&chat).await;
-            self.msg_ctx
-                .revoke_message_raw(target_id, revoke_type)
-                .await
-        })
-        .map_err(|e| BotError::WhatsApp(e.to_string()))?;
-        Ok(())
-    }
-
     fn extract_view_once(&self) -> BotResult<()> {
         self.block_on(view_once::extract_and_send_quoted(
             &self.msg_ctx,
@@ -382,6 +341,41 @@ impl BotActions for WaBotActions {
         ))
     }
 
+    fn ocr_image(&self) -> BotResult<()> {
+        self.block_on(crate::img_tools::ocr_and_send(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+        ))
+    }
+
+    fn remove_bg(&self) -> BotResult<()> {
+        self.block_on(crate::img_tools::nobg_and_send(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+        ))
+    }
+
+    fn qr_tool(&self, args: &str, as_barcode: bool) -> BotResult<()> {
+        self.block_on(crate::img_tools::qr_and_send(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+            args,
+            as_barcode,
+        ))
+    }
+
+    fn exif_tool(&self, strip: bool) -> BotResult<()> {
+        self.block_on(crate::img_tools::exif_and_send(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+            strip,
+        ))
+    }
+
     fn make_sticker(&self, opts: &str) -> BotResult<()> {
         self.block_on(sticker::make_sticker_and_send(
             &self.msg_ctx,
@@ -495,15 +489,6 @@ impl BotActions for WaBotActions {
 
     fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
         tokio::task::spawn_blocking(work);
-    }
-
-    fn google_search(&self, query: &str, news_only: bool) -> BotResult<Vec<SearchResultItem>> {
-        let q = query.to_owned();
-        self.block_on(async move {
-            tokio::task::spawn_blocking(move || search::google_search(&q, news_only))
-                .await
-                .map_err(|e| BotError::PluginExec(format!("worker search gagal: {e}")))?
-        })
     }
 }
 

@@ -45,9 +45,9 @@ fn handle_menu(ctx: &PluginContext) -> BotResult<()> {
 
     if is_filtered && grouped.is_empty() {
         return ctx.reply(messages::warn(&format!(
-            "Kategori `{}` tidak ditemukan.\nTersedia: `tools`, `downloader`, `sticker`, `search`{}",
+            "Kategori _{}_ tidak ditemukan.\nTersedia: _tools_, _downloader_, _sticker_{}",
             ctx.query.trim(),
-            if ctx.msg.caller.is_owner { ", `owner`" } else { "" }
+            if ctx.msg.caller.is_owner { ", _owner_" } else { "" }
         )));
     }
 

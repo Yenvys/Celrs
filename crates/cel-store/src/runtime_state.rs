@@ -89,7 +89,7 @@ impl RuntimeState {
 
     fn update_and_save(&self, mutate: impl FnOnce(&mut PersistedState)) -> BotResult<()> {
         let snapshot = {
-            let mut guard = self.inner.write().expect("runtime state lock poisoned");
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             mutate(&mut guard);
             guard.clone()
         };
@@ -187,7 +187,7 @@ impl RuntimeState {
         let mut new_indices = Vec::new();
         let mut changed = false;
         let snapshot = {
-            let mut guard = self.inner.write().expect("runtime state lock poisoned");
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             for (idx, url) in urls.iter().enumerate() {
                 if !guard.claude_watch_seen.iter().any(|seen| seen == url) {
                     guard.claude_watch_seen.push(url.clone());
@@ -226,8 +226,14 @@ fn save_atomic(path: &Path, state: &PersistedState) -> BotResult<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
     let json = serde_json::to_string_pretty(state)?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::write(&tmp, json) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

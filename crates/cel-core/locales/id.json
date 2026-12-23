@@ -4,7 +4,7 @@
   "deny.private_only": "Perintah ini hanya dapat digunakan di chat pribadi.",
   "deny.group_admin_only": "Kamu harus menjadi Admin grup terlebih dahulu.",
   "deny.bot_admin_only": "Bot harus menjadi Admin grup terlebih dahulu.",
-  "deny.mode_restricted": "Bot sedang dalam mode `{mode}`.",
+  "deny.mode_restricted": "Bot sedang dalam mode _{mode}_.",
   "deny.plugin_disabled": "Fitur ini sedang dinonaktifkan.",
   "deny.cooldown": "Tunggu *{secs} detik* lagi sebelum memakai perintah ini.",
   "label.ok": "Sukses",

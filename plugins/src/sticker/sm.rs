@@ -20,8 +20,8 @@ fn handle_sm(ctx: &PluginContext) -> BotResult<()> {
                 &format!("{} Pack|Author (reply stiker -> rename watermark)", ctx.command),
             ],
             &[
-                "Pada foto: `|` memisahkan teks atas dan bawah (tanpa `|` diletakkan di bawah).",
-                "Pada reply stiker dengan format `pack|author`: langsung mengganti watermark stiker.",
+                "Pada foto: _|_ memisahkan teks atas dan bawah (tanpa _|_ diletakkan di bawah).",
+                "Pada reply stiker dengan format _pack|author_: langsung mengganti watermark stiker.",
             ],
             "Pembuat Stiker Meme & Watermark (SM)",
         ));

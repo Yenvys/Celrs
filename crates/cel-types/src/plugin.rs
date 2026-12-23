@@ -7,7 +7,6 @@ pub enum CommandCategory {
     Tools,
     Downloader,
     Sticker,
-    Search,
     Owner,
 }
 
@@ -17,7 +16,6 @@ impl CommandCategory {
             Self::Tools => "Tools",
             Self::Downloader => "Downloader",
             Self::Sticker => "Sticker",
-            Self::Search => "Search",
             Self::Owner => "Owner",
         }
     }
@@ -92,6 +90,7 @@ pub struct QuotedMessage {
     pub body: String,
     pub is_view_once: bool,
     pub has_media: bool,
+    pub is_album: bool,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -103,17 +103,28 @@ pub fn resolve(query_or_url: &str, format: YoutubeFormat) -> BotResult<ResolvedD
     };
     let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
 
+    if let Ok(res) = resolve_via_innertube(&video_id, format) {
+        return Ok(res);
+    }
+
     if let Some(bin) = ytdlp_bin()
         && let Ok(res) = resolve_via_ytdlp(bin, &watch_url, format)
     {
         return Ok(res);
     }
 
-    if let Ok(res) = resolve_via_innertube(&video_id, format) {
-        return Ok(res);
-    }
-
     resolve_via_omdown(&watch_url, format)
+}
+
+fn is_mp3_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"ID3")
+        || bytes.starts_with(&[0xFF, 0xFB])
+        || bytes.starts_with(&[0xFF, 0xF3])
+        || bytes.starts_with(&[0xFF, 0xF2])
+}
+
+fn is_mp4_audio_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
 
 fn resolve_via_ytdlp(bin: &str, watch_url: &str, format: YoutubeFormat) -> BotResult<ResolvedDownload> {
@@ -253,22 +264,41 @@ fn resolve_via_innertube(video_id: &str, format: YoutubeFormat) -> BotResult<Res
                 .into_iter()
                 .flatten()
                 .filter(|f| {
-                    f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/"))
+                    f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/mp4"))
                         && f["url"].as_str().is_some()
                 })
                 .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))
+                .or_else(|| {
+                    adaptive
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| {
+                            f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/"))
+                                && f["url"].as_str().is_some()
+                        })
+                        .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))
+                })
                 .and_then(|f| f["url"].as_str())
                 .ok_or_else(|| BotError::Download("stream audio YouTube tidak tersedia".to_owned()))?;
 
             let raw = get_bytes(best_audio, &[], MAX_MEDIA_BYTES)?;
-            let mp3 = extract_mp3_from_bytes(&raw, "m4a").unwrap_or(raw);
+            let (audio, is_mp3) = if is_mp3_bytes(&raw) {
+                (raw, true)
+            } else if is_mp4_audio_bytes(&raw) {
+                (raw, false)
+            } else {
+                match extract_mp3_from_bytes(&raw, "webm") {
+                    Ok(mp3) => (mp3, true),
+                    Err(_) => (raw, false),
+                }
+            };
             Ok(ResolvedDownload {
                 platform: "YouTube MP3",
                 author,
                 title,
                 items: Vec::new(),
-                audio_bytes: Some(mp3.clone()),
-                audio_is_mp3: mp3.starts_with(b"ID3") || mp3.starts_with(&[0xFF, 0xFB]),
+                audio_bytes: Some(audio),
+                audio_is_mp3: is_mp3,
                 require_audio: false,
             })
         }
@@ -358,14 +388,22 @@ fn resolve_via_omdown(watch_url: &str, format: YoutubeFormat) -> BotResult<Resol
                 .find(|f| f.kind == "audio" || f.id.contains("mp3") || f.id.contains("audio"))
                 .ok_or_else(|| BotError::Download("format MP3 YouTube tidak ditemukan".to_owned()))?;
             let raw = omdown::download_with_session(&fmt.url, cookies)?;
-            let mp3 = extract_mp3_from_bytes(&raw, "mp3").unwrap_or(raw);
+            let (audio, is_mp3) = if is_mp3_bytes(&raw) {
+                (raw, true)
+            } else if is_mp4_audio_bytes(&raw) {
+                (raw, false)
+            } else {
+                let mp3 = extract_mp3_from_bytes(&raw, "mp3").unwrap_or(raw);
+                let flag = is_mp3_bytes(&mp3);
+                (mp3, flag)
+            };
             Ok(ResolvedDownload {
                 platform: "YouTube MP3",
                 author,
                 title,
                 items: Vec::new(),
-                audio_bytes: Some(mp3),
-                audio_is_mp3: true,
+                audio_bytes: Some(audio),
+                audio_is_mp3: is_mp3,
                 require_audio: false,
             })
         }

@@ -61,18 +61,20 @@ async fn extract_quoted(ctx: &MessageContext) -> Option<QuotedMessage> {
     let raw_sender = ci.participant.clone().unwrap_or_default();
     let resolved = identity::resolve_jid_str(&ctx.client, &raw_sender).await;
 
-    let (body, is_view_once, has_media) = if let Some(q) = quoted_proto {
+    let (body, is_view_once, has_media, is_album) = if let Some(q) = quoted_proto {
         let vo = crate::view_once::is_view_once(q)
             || crate::view_once::is_known_view_once(&id, Some(q));
         (
             extract_proto_text(q).unwrap_or_default(),
             vo,
             message_has_media(q),
+            q.get_base_message().album_message.is_set(),
         )
     } else {
         (
             String::new(),
             crate::view_once::is_known_view_once(&id, None),
+            false,
             false,
         )
     };
@@ -84,6 +86,7 @@ async fn extract_quoted(ctx: &MessageContext) -> Option<QuotedMessage> {
         body,
         is_view_once,
         has_media,
+        is_album,
     })
 }
 

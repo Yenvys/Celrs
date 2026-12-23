@@ -6,7 +6,7 @@ pub use cel_plugin_macros::cel_plugin;
 pub use cel_types::{
     BotError, BotMode, BotResult, Caller, CommandCategory, CommandScope, DefenseConfig,
     DefenseStatus, DenyReason, DownloadPlatform, DownloadTarget, IncomingMessage, PluginMeta,
-    QuotedMessage, SearchResultItem, YoutubeFormat,
+    QuotedMessage, YoutubeFormat,
 };
 pub use context::{BotActions, PluginContext, RuntimeSnapshot, SpyRvoStatus};
 pub use linkme;

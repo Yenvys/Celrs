@@ -125,6 +125,31 @@ pub fn normalize_target_format(raw: &str) -> String {
         "slow" | "slowed" => "slow".to_owned(),
         "nightcore" | "fast" => "nightcore".to_owned(),
         "reverse" | "rev" => "reverse".to_owned(),
+        "duotone" => "duotone".to_owned(),
+        "vintage" | "sepia" => "vintage".to_owned(),
+        "vignette" => "vignette".to_owned(),
+        "noise" | "grain" => "noise".to_owned(),
+        "glitch" => "glitch".to_owned(),
+        "halftone" => "halftone".to_owned(),
+        "cartoon" => "cartoon".to_owned(),
+        "oilpaint" | "oilpainting" | "oil" => "oilpaint".to_owned(),
+        "tiltshift" => "tiltshift".to_owned(),
+        "colorsplash" | "splash" => "colorsplash".to_owned(),
+        "coloring" | "coloringpage" => "coloring".to_owned(),
+        "circle" | "circlecrop" => "circle".to_owned(),
+        "rounded" | "round" => "rounded".to_owned(),
+        "border" | "frame" => "border".to_owned(),
+        "resize" | "preset" | "pasfoto" => "resize".to_owned(),
+        "split" | "grid" | "iggrid" | "carousel" => "split".to_owned(),
+        "collage" | "merge" | "gabung" => "collage".to_owned(),
+        "ascii" | "toascii" => "ascii".to_owned(),
+        "palette" | "colors" | "warna" => "palette".to_owned(),
+        "stego" | "hide" | "unhide" => "stego".to_owned(),
+        "pdfimg" | "pdftopng" => "pdfimg".to_owned(),
+        "pdfextract" => "pdfextract".to_owned(),
+        "avif" | "toavif" => "avif".to_owned(),
+        "tiff" | "tif" | "totiff" => "tiff".to_owned(),
+        "ico" | "toico" | "favicon" => "ico".to_owned(),
         other => other.trim_start_matches("to").to_owned(),
     }
 }
@@ -140,7 +165,10 @@ impl IncomingMedia {
     fn is_image_like(&self) -> bool {
         matches!(self.kind, SourceKind::Image | SourceKind::Sticker)
             || self.mime.starts_with("image/")
-            || matches!(self.ext().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp")
+            || matches!(
+                self.ext().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "heic" | "heif" | "avif" | "tiff" | "tif" | "svg" | "psd"
+            )
     }
 
     fn is_video_like(&self) -> bool {
@@ -572,6 +600,48 @@ pub async fn convert_and_send(
         return Ok(());
     }
 
+    // Collage / merge from a quoted album
+    if req.target == "collage" {
+        let parent_id = crate::sticker_pack::quoted_album_parent_id(msg_ctx).ok_or_else(|| {
+            BotError::PluginExec("reply pesan album foto untuk menggabungkan collage".to_owned())
+        })?;
+        let chat_str = chat_jid.to_string();
+        let children = crate::sticker_pack::lookup_album_children(&chat_str, &parent_id)
+            .ok_or_else(|| {
+                BotError::PluginExec(
+                    "isi album tidak ada di cache bot (kirim ulang album lalu reply collage)".to_owned(),
+                )
+            })?;
+        let mut images = Vec::new();
+        for (idx, msg) in children.iter().take(16).enumerate() {
+            if let Ok(m) = crate::sticker_pack::download_album_media(msg_ctx, msg, idx).await
+                && m.kind == SourceKind::Image
+            {
+                let ext = m.ext();
+                images.push((m.bytes, if ext.is_empty() { "jpg".to_owned() } else { ext }));
+            }
+        }
+        let count = images.len();
+        let out = tokio::task::spawn_blocking(move || crate::img_fx::collage_images(&images))
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker collage gagal: {e}")))??;
+        let cap = format!("♯ *COLLAGE*\n> *Jumlah:* {count} foto");
+        if req.as_doc {
+            return send_doc(msg_ctx, throttle, ban, out, "collage.jpg", "image/jpeg", Some(&cap)).await;
+        }
+        let up = msg_ctx
+            .client
+            .upload(out, MediaType::Image, UploadOptions::default())
+            .await
+            .map_err(|e| BotError::WhatsApp(format!("unggah collage gagal: {e}")))?;
+        let opts = ImageOptions::default()
+            .with_mimetype("image/jpeg")
+            .with_caption(cap)
+            .with_context_info(Box::new(msg_ctx.build_quote_context()));
+        send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
+        return Ok(());
+    }
+
     // URL -> PDF (.topdf https://example.com)
     if req.target == "pdf"
         && let Some(ref web_url) = req.url
@@ -596,8 +666,10 @@ pub async fn convert_and_send(
     let media_res = download_target_media(msg_ctx).await;
     let media = match media_res {
         Ok(m) => m,
-        Err(_) if req.url.is_some() => {
-            let url_str = req.url.unwrap();
+        Err(e) => {
+            let Some(url_str) = req.url else {
+                return Err(e);
+            };
             let fmt = if req.target == "vn" {
                 "ogg".to_owned()
             } else {
@@ -617,12 +689,11 @@ pub async fn convert_and_send(
                 &out_name,
                 "application/octet-stream",
                 Some(&format!(
-                    "♯ *KONVERSI BERHASIL*\n> *Berkas:* `{out_name}`\n> *Ukuran:* {kb:.1} KB\n> *Engine:* Convertio"
+                    "♯ *KONVERSI BERHASIL*\n> *Berkas:* _{out_name}_\n> *Ukuran:* {kb:.1} KB\n> *Engine:* Convertio"
                 )),
             )
             .await;
         }
-        Err(e) => return Err(e),
     };
 
     let in_ext = media
@@ -630,6 +701,54 @@ pub async fn convert_and_send(
         .rsplit_once('.')
         .map_or("bin", |(_, e)| e)
         .to_owned();
+
+    // Extended Photo Effects & Shapes (duotone, vintage, vignette, noise, glitch, halftone, cartoon, oilpaint, tiltshift, colorsplash, coloring, circle, rounded, border)
+    if let Some((vf, caption, needs_png)) =
+        crate::img_fx::extended_effect_filter(&req.target, req.level, &req.arg_text)
+    {
+        if !media.is_image_like() {
+            return Err(BotError::PluginExec(
+                "efek foto hanya mendukung gambar atau stiker statis".to_owned(),
+            ));
+        }
+        let target_tag = req.target.clone();
+        let out_ext = if needs_png { "png" } else { "jpg" };
+        let mime = if needs_png { "image/png" } else { "image/jpeg" };
+        let bytes = tokio::task::spawn_blocking(move || {
+            let args: Vec<&str> = if needs_png {
+                vec!["-frames:v", "1", "-vf", &vf]
+            } else {
+                vec!["-frames:v", "1", "-vf", &vf, "-q:v", "2"]
+            };
+            run_ffmpeg_convert(&media.bytes, &in_ext, out_ext, &args)
+        })
+        .await
+        .map_err(|e| BotError::PluginExec(format!("worker efek gagal: {e}")))??;
+
+        if req.as_doc || needs_png {
+            return send_doc(
+                msg_ctx,
+                throttle,
+                ban,
+                bytes,
+                &format!("{target_tag}.{out_ext}"),
+                mime,
+                Some(&caption),
+            )
+            .await;
+        }
+        let up = msg_ctx
+            .client
+            .upload(bytes, MediaType::Image, UploadOptions::default())
+            .await
+            .map_err(|e| BotError::WhatsApp(format!("unggah hasil efek gagal: {e}")))?;
+        let opts = ImageOptions::default()
+            .with_mimetype(mime)
+            .with_caption(caption)
+            .with_context_info(Box::new(msg_ctx.build_quote_context()));
+        send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
+        return Ok(());
+    }
 
     // Photo Effects (-blur, -pixel, -8bit, -sketsa, -gray, -invert, -mirror, -rotate)
     if let Some((vf, caption)) = build_photo_effect_filter(&req) {
@@ -719,13 +838,29 @@ pub async fn convert_and_send(
                 send_checked(msg_ctx, throttle, ban, chat_jid, video_message(up, opts)).await?;
                 Ok(())
             } else {
-                let bytes = tokio::task::spawn_blocking(move || {
-                    run_ffmpeg_convert(&media.bytes, &in_ext, "jpg", &["-frames:v", "1", "-q:v", "9"])
-                })
-                .await
-                .map_err(|e| BotError::PluginExec(format!("worker kompres gambar gagal: {e}")))??;
-                let new_kb = (bytes.len() as f64) / 1024.0;
-                let cap = format!("♯ *KOMPRES FOTO*\n> *Ukuran:* {orig_kb:.1} KB ➔ {new_kb:.1} KB");
+                let target_opt = crate::img_fx::parse_target_bytes(&req.tail_args);
+                let (bytes, cap) = if let Some(target_b) = target_opt {
+                    let (out, q) = tokio::task::spawn_blocking(move || {
+                        crate::img_fx::compress_to_target(&media.bytes, &in_ext, target_b)
+                    })
+                    .await
+                    .map_err(|e| BotError::PluginExec(format!("worker kompres gagal: {e}")))??;
+                    let new_kb = (out.len() as f64) / 1024.0;
+                    let tgt_kb = (target_b as f64) / 1024.0;
+                    let c = format!(
+                        "♯ *KOMPRES TARGET*\n> *Ukuran:* {orig_kb:.1} KB ➔ {new_kb:.1} KB\n> *Target:* ≤ {tgt_kb:.0} KB (q={q})"
+                    );
+                    (out, c)
+                } else {
+                    let out = tokio::task::spawn_blocking(move || {
+                        run_ffmpeg_convert(&media.bytes, &in_ext, "jpg", &["-frames:v", "1", "-q:v", "9"])
+                    })
+                    .await
+                    .map_err(|e| BotError::PluginExec(format!("worker kompres gambar gagal: {e}")))??;
+                    let new_kb = (out.len() as f64) / 1024.0;
+                    let c = format!("♯ *KOMPRES FOTO*\n> *Ukuran:* {orig_kb:.1} KB ➔ {new_kb:.1} KB");
+                    (out, c)
+                };
                 if req.as_doc {
                     return send_doc(msg_ctx, throttle, ban, bytes, "compressed.jpg", "image/jpeg", Some(&cap)).await;
                 }
@@ -776,7 +911,7 @@ pub async fn convert_and_send(
             };
             let start = parts.first().filter(|s| valid_ts(s)).cloned().ok_or_else(|| {
                 BotError::PluginExec(
-                    "masukkan waktu awal/akhir, contoh: `.conv -trim 00:05 00:20`".to_owned(),
+                    "masukkan waktu awal/akhir, contoh: _.conv -trim 00:05 00:20_".to_owned(),
                 )
             })?;
             let end = parts.get(1).filter(|s| valid_ts(s)).cloned();
@@ -1018,6 +1153,181 @@ pub async fn convert_and_send(
             )
             .await
         }
+        "resize" if is_img => {
+            let (w, h, label) = crate::img_fx::parse_resize_spec(&req.tail_args).ok_or_else(|| {
+                BotError::PluginExec(
+                    "format/preset tidak dikenali. Contoh: _resize 1080x1080_, _resize pasfoto3x4_, _resize wadp_, _resize igstory_, _resize ytthumb_, _resize uspassport_, _resize schengen_"
+                        .to_owned(),
+                )
+            })?;
+            let bytes = tokio::task::spawn_blocking(move || {
+                crate::img_fx::resize_with_crop(&media.bytes, &in_ext, w, h)
+            })
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker resize gagal: {e}")))??;
+            let cap = format!("♯ *RESIZE / PRESET*\n> *Preset:* {label}\n> *Dimensi:* _{w}x{h}_");
+            if req.as_doc {
+                return send_doc(msg_ctx, throttle, ban, bytes, "resized.jpg", "image/jpeg", Some(&cap)).await;
+            }
+            let up = msg_ctx
+                .client
+                .upload(bytes, MediaType::Image, UploadOptions::default())
+                .await
+                .map_err(|e| BotError::WhatsApp(format!("unggah resize gagal: {e}")))?;
+            let opts = ImageOptions::default()
+                .with_mimetype("image/jpeg")
+                .with_caption(cap)
+                .with_context_info(Box::new(msg_ctx.build_quote_context()));
+            send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
+            Ok(())
+        }
+        "split" if is_img => {
+            let (cols, rows) = crate::img_fx::parse_grid_spec(&req.tail_args, (3, 3));
+            let tiles = tokio::task::spawn_blocking(move || {
+                crate::img_fx::split_image_grid(&media.bytes, &in_ext, cols, rows)
+            })
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker split gagal: {e}")))??;
+            crate::img_tools::send_image_list_as_album(
+                msg_ctx,
+                throttle,
+                ban,
+                "Image Split",
+                format!("Grid {cols}x{rows} ({} potongan)", tiles.len()),
+                tiles,
+                "image/jpeg",
+            )
+            .await
+        }
+        "ascii" if is_img => {
+            let width = req.level.unwrap_or(44);
+            let art = tokio::task::spawn_blocking(move || {
+                crate::img_fx::image_to_ascii(&media.bytes, &in_ext, width)
+            })
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker ascii gagal: {e}")))??;
+            let body = format!("```\n{art}```");
+            send_checked(
+                msg_ctx,
+                throttle,
+                ban,
+                chat_jid,
+                wa::Message::text_with_context(&body, msg_ctx.build_quote_context()),
+            )
+            .await?;
+            Ok(())
+        }
+        "palette" if is_img => {
+            let count = req.level.unwrap_or(5) as usize;
+            let (colors, png) = tokio::task::spawn_blocking(move || {
+                crate::img_fx::extract_color_palette(&media.bytes, &in_ext, count)
+            })
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker palette gagal: {e}")))??;
+            let hex_list: Vec<String> = colors
+                .iter()
+                .map(|c| format!("_#{:02X}{:02X}{:02X}_ (rgb {},{},{})", c[0], c[1], c[2], c[0], c[1], c[2]))
+                .collect();
+            let cap = format!("♯ *COLOR PALETTE*\n{}", hex_list.iter().map(|l| format!("> • {l}")).collect::<Vec<_>>().join("\n"));
+            let up = msg_ctx
+                .client
+                .upload(png, MediaType::Image, UploadOptions::default())
+                .await
+                .map_err(|e| BotError::WhatsApp(format!("unggah palette gagal: {e}")))?;
+            let opts = ImageOptions::default()
+                .with_mimetype("image/png")
+                .with_caption(cap)
+                .with_context_info(Box::new(msg_ctx.build_quote_context()));
+            send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
+            Ok(())
+        }
+        "stego" if is_img => {
+            let mut parts = req.tail_args.splitn(2, char::is_whitespace);
+            let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+            let payload = parts.next().unwrap_or("").trim().to_owned();
+            if sub == "decode" || sub == "read" || sub == "cek" || req.tail_args.is_empty() {
+                let text = tokio::task::spawn_blocking(move || {
+                    crate::img_fx::stego_decode_png(&media.bytes, &in_ext)
+                })
+                .await
+                .map_err(|e| BotError::PluginExec(format!("worker stego gagal: {e}")))??;
+                let body = format!("♯ *STEGANOGRAPHY DECODE*\n\n{text}");
+                send_checked(
+                    msg_ctx,
+                    throttle,
+                    ban,
+                    chat_jid,
+                    wa::Message::text_with_context(&body, msg_ctx.build_quote_context()),
+                )
+                .await?;
+                Ok(())
+            } else {
+                let secret = if sub == "encode" || sub == "hide" {
+                    payload
+                } else {
+                    req.tail_args.clone()
+                };
+                if secret.is_empty() {
+                    return Err(BotError::PluginExec(
+                        "tulis teks rahasia: _convert stego encode <teks>_".to_owned(),
+                    ));
+                }
+                let png = tokio::task::spawn_blocking(move || {
+                    crate::img_fx::stego_encode_png(&media.bytes, &in_ext, &secret)
+                })
+                .await
+                .map_err(|e| BotError::PluginExec(format!("worker stego gagal: {e}")))??;
+                send_doc(
+                    msg_ctx,
+                    throttle,
+                    ban,
+                    png,
+                    "stego.png",
+                    "image/png",
+                    Some("♯ *STEGANOGRAPHY ENCODE*\n> Kirim sebagai *dokumen* PNG (jangan foto biasa) agar bit pesan tidak rusak kompresi WA."),
+                )
+                .await
+            }
+        }
+        "pdfimg" | "pdfextract" => {
+            let extract = req.target == "pdfextract";
+            let pages = tokio::task::spawn_blocking(move || {
+                crate::img_tools::pdf_to_images(&media.bytes, extract)
+            })
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker PDF image gagal: {e}")))??;
+            crate::img_tools::send_image_list_as_album(
+                msg_ctx,
+                throttle,
+                ban,
+                "PDF to Image",
+                format!("{} gambar dari PDF", pages.len()),
+                pages,
+                "image/png",
+            )
+            .await
+        }
+        t if matches!(t, "avif" | "tiff" | "tif" | "ico")
+            || (is_img && matches!(in_ext.as_str(), "heic" | "heif" | "svg" | "psd")) =>
+        {
+            let target = req.target.clone();
+            let (out, name, mime) = tokio::task::spawn_blocking(move || {
+                crate::img_tools::convert_special_format(&media.bytes, &in_ext, &target)
+            })
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker format khusus gagal: {e}")))??;
+            let kb = (out.len() as f64) / 1024.0;
+            send_doc(
+                msg_ctx,
+                throttle,
+                ban,
+                out,
+                name,
+                mime,
+                Some(&format!("♯ *KONVERSI BERHASIL*\n> *Berkas:* _{name}_ ({kb:.1} KB)")),
+            )
+            .await
+        }
         "png" | "jpg" if is_img => {
             let ext = req.target.clone();
             let bytes = tokio::task::spawn_blocking(move || {
@@ -1236,7 +1546,7 @@ pub async fn convert_and_send(
                 &out_name,
                 "application/octet-stream",
                 Some(&format!(
-                    "♯ *KONVERSI BERHASIL*\n> *Berkas:* `{out_name}`\n> *Ukuran:* {kb:.1} KB\n> *Engine:* Convertio"
+                    "♯ *KONVERSI BERHASIL*\n> *Berkas:* _{out_name}_\n> *Ukuran:* {kb:.1} KB\n> *Engine:* Convertio"
                 )),
             )
             .await

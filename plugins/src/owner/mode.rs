@@ -16,8 +16,8 @@ fn handle_mode(ctx: &PluginContext) -> BotResult<()> {
         let cur = ctx.actions.current_mode();
         return ctx.reply(format!(
             "♯ *MODE BOT*\n\
-             > *Aktif:* `{cur}` — {}\n\
-             > *Pakai:* `{}{} <self|public|group|private>`",
+             > *Aktif:* _{cur}_ — {}\n\
+             > *Pakai:* _{}{} <self|public|group|private>_",
             cur.description(),
             ctx.prefix,
             ctx.command
@@ -29,7 +29,7 @@ fn handle_mode(ctx: &PluginContext) -> BotResult<()> {
             ctx.actions.set_mode(next)?;
             let _ = ctx.react("✅");
             ctx.reply(messages::ok(&format!(
-                "Mode bot diubah ke `{next}` ({})",
+                "Mode bot diubah ke _{next}_ ({})",
                 next.description()
             )))
         }

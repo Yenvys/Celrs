@@ -1,7 +1,7 @@
 //! Music search & delivery (`play` audio-only and `spotify` thumbnail+info+audio) without external API keys.
 
 use super::http::{MAX_MEDIA_BYTES, extract_meta_content, get_bytes, get_text, percent_encode};
-use super::media::{self, extract_mp3_from_bytes, send_checked};
+use super::media::send_checked;
 use super::yt;
 use crate::ban::BanState;
 use crate::throttle::SendThrottle;
@@ -178,7 +178,32 @@ pub async fn play_and_send(
         .await
         .map_err(|e| BotError::Download(format!("worker play gagal: {e}")))??;
 
-    media::deliver_download(msg_ctx, throttle, ban, resolved).await
+    let audio_bytes = resolved
+        .audio_bytes
+        .ok_or_else(|| BotError::Download("audio tidak tersedia".to_owned()))?;
+    let mime = if resolved.audio_is_mp3 {
+        "audio/mpeg"
+    } else {
+        "audio/mp4"
+    };
+    let aud_up = msg_ctx
+        .client
+        .upload(audio_bytes, MediaType::Audio, UploadOptions::default())
+        .await
+        .map_err(|e| BotError::WhatsApp(format!("unggah audio gagal: {e}")))?;
+    let aud_opts = AudioOptions::default()
+        .with_mimetype(mime)
+        .with_ptt(false)
+        .with_context_info(Box::new(msg_ctx.build_quote_context()));
+    send_checked(
+        msg_ctx,
+        throttle,
+        ban,
+        &msg_ctx.info.source.chat,
+        audio_message(aud_up, aud_opts),
+    )
+    .await?;
+    Ok(())
 }
 
 pub async fn spotify_and_send(
@@ -204,14 +229,8 @@ pub async fn spotify_and_send(
             .or_else(|_| yt::resolve(&raw, YoutubeFormat::Mp3))?;
         let raw_audio = resolved
             .audio_bytes
-            .ok_or_else(|| BotError::Download("audio MP3 tidak tersedia".to_owned()))?;
-        let (audio, mp3_flag) = if resolved.audio_is_mp3 {
-            (raw_audio, true)
-        } else if let Ok(converted) = extract_mp3_from_bytes(&raw_audio, "m4a") {
-            (converted, true)
-        } else {
-            (raw_audio, false)
-        };
+            .ok_or_else(|| BotError::Download("audio tidak tersedia".to_owned()))?;
+        let (audio, mp3_flag) = (raw_audio, resolved.audio_is_mp3);
 
         let final_meta = meta_opt.unwrap_or_else(|| TrackMeta {
             title: resolved.title.clone().unwrap_or_else(|| raw.clone()),
@@ -278,21 +297,6 @@ pub async fn spotify_and_send(
             wa::Message::text_with_context(&info_text, msg_ctx.build_quote_context()),
         )
         .await;
-    }
-
-    if let Some(thumb) = cover_bytes {
-        let mut ad = wa::context_info::ExternalAdReplyInfo::default();
-        ad.title = Some(meta.title.clone());
-        if !meta.artist.is_empty() {
-            ad.body = Some(meta.artist.clone());
-        }
-        ad.media_type = Some(wa::context_info::external_ad_reply_info::MediaType::IMAGE);
-        ad.thumbnail = Some(thumb);
-        ad.render_larger_thumbnail = Some(false);
-        if let Some(ref url) = meta.source_url {
-            ad.source_url = Some(url.clone());
-        }
-        audio_quote.external_ad_reply = waproto::protobuf::MessageField::some(ad);
     }
 
     let aud_up = msg_ctx

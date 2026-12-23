@@ -146,7 +146,7 @@ fn run_step(
         }
     }
     let (stdout, stderr, status, timed_out) = run_command_with_timeout(cmd, timeout)
-        .map_err(|e| format!("gagal menjalankan `{}`: {e}", bin.display()))?;
+        .map_err(|e| format!("gagal menjalankan _{}_: {e}", bin.display()))?;
     if timed_out {
         return Err(format!("perintah timeout ({} detik)", timeout.as_secs()));
     }
@@ -209,7 +209,7 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                 &format!("{} -f (fetch + reset --hard origin lalu build & restart)", ctx.command),
                 &format!("{} build (paksa compile ulang binary lalu restart)", ctx.command),
             ],
-            &["Secara default `.restart` otomatis menjalankan `git pull` dan rebuild jika ada commit baru."],
+            &["Secara default _.restart_ otomatis menjalankan _git pull_ dan rebuild jika ada commit baru."],
             "Auto-Update & Restart Bot",
         )),
         RestartAction::Update {
@@ -266,13 +266,13 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                         let after = git_short_head(root_ref);
                         changed = before != after;
                         let first_line = msg.lines().last().unwrap_or("ok");
-                        summary.push(format!("> *Git:* `{before}` -> `{after}` ({first_line})"));
+                        summary.push(format!("> *Git:* _{before}_ -> _{after}_ ({first_line})"));
                     }
                     Err(err) => {
                         let _ = ctx.react("❌");
                         let short: String = err.chars().take(600).collect();
                         return ctx.reply(messages::error(&format!(
-                            "`git pull` gagal:\n{short}\n\nGunakan `{}{} fast` untuk restart tanpa pull.",
+                            "_git pull_ gagal:\n{short}\n\nGunakan _{}{} fast_ untuk restart tanpa pull.",
                             ctx.prefix, ctx.command
                         )));
                     }
@@ -300,7 +300,7 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                 ) {
                     Ok(_) => {
                         let secs = t0.elapsed().as_secs();
-                        summary.push(format!("> *Build:* `{profile}` selesai dalam {secs}s"));
+                        summary.push(format!("> *Build:* _{profile}_ selesai dalam {secs}s"));
                     }
                     Err(err) => {
                         let _ = ctx.react("❌");
@@ -313,7 +313,7 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                             .rev()
                             .collect::<Vec<_>>()
                             .join("\n");
-                        return ctx.reply(messages::error(&format!("`cargo build` gagal:\n{tail}")));
+                        return ctx.reply(messages::error(&format!("_cargo build_ gagal:\n{tail}")));
                     }
                 }
             } else if pull && !changed {

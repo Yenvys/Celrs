@@ -351,7 +351,7 @@ pub fn inspect_message_threat(
     if is_status && !cfg.allow_status.is_empty() {
         let kind = top_level_kind(msg);
         if !cfg.allow_status.iter().any(|allowed| allowed == kind) {
-            return Some(format!("Pesan status tipe `{kind}` tidak diizinkan"));
+            return Some(format!("Pesan status tipe _{kind}_ tidak diizinkan"));
         }
     }
 
@@ -536,12 +536,7 @@ fn is_blockable_jid(jid: &str) -> bool {
     jid.ends_with("@s.whatsapp.net") || jid.ends_with("@lid")
 }
 
-pub(crate) fn unix_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
+pub(crate) use cel_core::unix_now_secs;
 
 pub(crate) fn is_backlog_message(
     is_offline: bool,
@@ -756,9 +751,9 @@ async fn notify_owners(
         match group_subject {
             Some(subj) if !subj.is_empty() => {
                 let safe_subj = sanitize_display_text(subj, 64);
-                format!("Grup {safe_subj} (`{chat_jid}`)")
+                format!("Grup {safe_subj} (_{chat_jid}_)")
             }
-            _ => format!("Grup (`{chat_jid}`)"),
+            _ => format!("Grup (_{chat_jid}_)"),
         }
     } else {
         "Private Chat".to_owned()

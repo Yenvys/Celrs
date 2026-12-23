@@ -71,7 +71,7 @@ mod tests {
         assert!(tr(Lang::En, "deny.owner_only").contains("Owner"));
         assert_eq!(
             tr_fmt(Lang::En, "deny.mode_restricted", &[("mode", "self")]),
-            "Bot is currently in `self` mode."
+            "Bot is currently in _self_ mode."
         );
     }
 }

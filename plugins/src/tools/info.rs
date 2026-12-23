@@ -20,7 +20,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
                 && (meta.name == needle || meta.aliases.contains(&needle.as_str()))
         });
         let Some(meta) = found else {
-            return ctx.reply(messages::warn(&format!("Command `{needle}` tidak ditemukan.")));
+            return ctx.reply(messages::warn(&format!("Command _{needle}_ tidak ditemukan.")));
         };
 
         let scope = match meta.scope {
@@ -55,10 +55,10 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         };
 
         return ctx.reply(format!(
-            "♯ *INFO COMMAND — `{cmd_prefix}{}`*\n\
+            "♯ *INFO COMMAND — _{cmd_prefix}{}_*\n\
              > *Kategori:* {}\n\
              > *Alias:* {}\n\
-             > *Pakai:* `{}`\n\
+             > *Pakai:* _{}_\n\
              > *Scope:* {} | *Akses:* {}\n\
              > *Deskripsi:* {}",
             meta.name,
@@ -135,9 +135,9 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
     };
 
     let caller_disp = if caller.push_name.is_empty() {
-        format!("`{}` ({role})", caller.sender_num)
+        format!("_{}_ ({role})", caller.sender_num)
     } else {
-        format!("{} · `{}` ({role})", caller.push_name, caller.sender_num)
+        format!("{} · _{}_ ({role})", caller.push_name, caller.sender_num)
     };
     let visible_cmds = ctx
         .plugins
@@ -150,7 +150,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
     ctx.reply(format!(
         "♯ *INFO BOT — {}*\n\
          > *Versi:* v{} | *Platform:* {}/{}\n\
-         > *Mode:* `{}` | *Prefix:* `{}` | *Lang:* `{}`\n\
+         > *Mode:* _{}_ | *Prefix:* _{}_ | *Lang:* _{}_\n\
          > *Runtime:* {} | *Total:* {visible_cmds} Commands\n\n\
          ♯ *Sistem & Memori*\n\
          > *RAM Bot:* {}\n\
@@ -158,14 +158,14 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
          > *CPU:* {}\n\
          > *Sesi DB:* {}\n\n\
          ♯ *Konfigurasi Aktif*\n\
-         > *AntiCall:* `{}` | *AutoRead:* `{}`\n\
-         > *TypoSuggest:* `{}` | *NoPrefix:* `{}`\n\
-         > *SpyRVO:* `{}` | *Defender:* `{}` ({} diblokir)\n\
-         > *RFR Watcher:* `{rfr_state}` | *X:* `{rfr_x}`\n\n\
+         > *AntiCall:* _{}_ | *AutoRead:* _{}_\n\
+         > *TypoSuggest:* _{}_ | *NoPrefix:* _{}_\n\
+         > *SpyRVO:* _{}_ | *Defender:* _{}_ ({} diblokir)\n\
+         > *RFR Watcher:* _{rfr_state}_ | *X:* _{rfr_x}_\n\n\
          ♯ *Sesi Chat*\n\
          > *Pengirim:* {caller_disp}\n\
          > *Lokasi:* {}\n\
-         > *Tip:* `{}{} <cmd>` detail · `{}menu <kategori>` filter",
+         > *Tip:* _{}{} <cmd>_ detail · _{}menu <kategori>_ filter",
         ctx.actions.bot_name(),
         env!("CARGO_PKG_VERSION"),
         stats.os,

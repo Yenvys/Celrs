@@ -112,7 +112,7 @@ fn handle_dl(ctx: &PluginContext) -> BotResult<()> {
                 ],
                 &[
                     "Mendukung Instagram, TikTok, Facebook, Threads, X/Twitter, & YouTube (atau reply pesan berisi link).",
-                    "Link YouTube otomatis MP4 (tambah `-mp3` untuk audio MP3); IG/TT >1 foto dikirim sebagai Album + audio MP3.",
+                    "Link YouTube otomatis MP4 (tambah _-mp3_ untuk audio MP3); IG/TT >1 foto dikirim sebagai Album + audio MP3.",
                 ],
                 "Auto Media & Video Downloader (Zero-API)",
             ));

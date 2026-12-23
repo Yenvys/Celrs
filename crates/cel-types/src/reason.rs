@@ -26,7 +26,7 @@ impl DenyReason {
             Self::PrivateOnly => "Perintah ini hanya dapat digunakan di chat pribadi.".to_owned(),
             Self::GroupAdminOnly => "Kamu harus menjadi Admin grup terlebih dahulu.".to_owned(),
             Self::BotAdminOnly => "Bot harus menjadi Admin grup terlebih dahulu.".to_owned(),
-            Self::ModeRestricted(mode) => format!("Bot sedang dalam mode `{mode}`."),
+            Self::ModeRestricted(mode) => format!("Bot sedang dalam mode _{mode}_."),
             Self::PluginDisabled => "Fitur ini sedang dinonaktifkan.".to_owned(),
         }
     }

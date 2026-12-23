@@ -4,6 +4,7 @@ use cel_plugin_api::{BotError, BotResult};
 use std::sync::OnceLock;
 use std::time::Duration;
 use ureq::Agent;
+use ureq::ResponseExt;
 use ureq::config::Config;
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
@@ -11,6 +12,13 @@ pub const MAX_MEDIA_BYTES: u64 = 85 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
+static BOUNDARY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn sanitize_header_param(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '"'))
+        .collect()
+}
 
 pub fn agent() -> &'static Agent {
     AGENT.get_or_init(|| {
@@ -55,12 +63,7 @@ pub fn get_text(url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> 
         .call()
         .map_err(|e| BotError::Download(format!("HTTP GET gagal ({url}): {e}")))?;
     let status = resp.status().as_u16();
-    let final_url = resp
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(url)
-        .to_owned();
+    let final_url = resp.get_uri().to_string();
     let set_cookies = collect_cookies(resp.headers());
     let bytes = resp
         .into_body()
@@ -186,14 +189,20 @@ pub fn post_multipart(
     headers: &[(&str, &str)],
     max_resp_bytes: u64,
 ) -> BotResult<(u16, Vec<u8>)> {
-    let boundary = format!("----CelBoundary{:x}", std::process::id());
+    let seq = BOUNDARY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let boundary = format!("----CelB{:x}{:x}{:x}", std::process::id(), seq, nanos);
     let mut body = Vec::with_capacity(4096);
     for (name, val) in parts {
+        let safe_name = sanitize_header_param(name);
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         match val {
             MultipartValue::Text(txt) => {
                 body.extend_from_slice(
-                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{txt}\r\n")
+                    format!("Content-Disposition: form-data; name=\"{safe_name}\"\r\n\r\n{txt}\r\n")
                         .as_bytes(),
                 );
             }
@@ -202,10 +211,12 @@ pub fn post_multipart(
                 mime,
                 bytes,
             } => {
+                let safe_file = sanitize_header_param(filename);
+                let safe_mime = sanitize_header_param(mime);
                 body.extend_from_slice(
                     format!(
-                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n\
-                         Content-Type: {mime}\r\n\r\n"
+                        "Content-Disposition: form-data; name=\"{safe_name}\"; filename=\"{safe_file}\"\r\n\
+                         Content-Type: {safe_mime}\r\n\r\n"
                     )
                     .as_bytes(),
                 );
@@ -267,6 +278,14 @@ pub fn percent_encode(input: &str) -> String {
 pub fn unescape_html_and_json_url(raw: &str) -> String {
     raw.replace("\\u0026", "&")
         .replace("\\u002F", "/")
+        .replace("\\u002f", "/")
+        .replace("\\u003D", "=")
+        .replace("\\u003d", "=")
+        .replace("\\u003F", "?")
+        .replace("\\u003f", "?")
+        .replace("\\u0025", "%")
+        .replace("\\u002B", "+")
+        .replace("\\u002b", "+")
         .replace("\\/", "/")
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
@@ -369,5 +388,10 @@ mod tests {
             extract_meta_content(html, "og:video").as_deref(),
             Some("https://cdn.example.com/v.mp4?a=1&b=2")
         );
+    }
+
+    #[test]
+    fn sanitizes_multipart_header_params() {
+        assert_eq!(sanitize_header_param("a\"\r\nX-Evil: 1.pdf"), "aX-Evil: 1.pdf");
     }
 }

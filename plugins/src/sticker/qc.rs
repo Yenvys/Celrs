@@ -22,7 +22,7 @@ fn handle_qc(ctx: &PluginContext) -> BotResult<()> {
             ],
             &[
                 "Mengambil foto profil dan nama target otomatis saat me-reply pesan.",
-                "Jika me-reply stiker dengan format `pack|author`, stiker langsung di-rename.",
+                "Jika me-reply stiker dengan format _pack|author_, stiker langsung di-rename.",
             ],
             "Quote Chat & Watermark Sticker (QC)",
         ));

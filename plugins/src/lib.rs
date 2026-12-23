@@ -1,6 +1,5 @@
 pub mod downloader;
 pub mod owner;
-pub mod search;
 pub mod sticker;
 pub mod tools;
 
@@ -10,11 +9,14 @@ pub fn link_all() {
     std::hint::black_box(&downloader::play::PLUGIN_PLAY);
     std::hint::black_box(&downloader::spotify::PLUGIN_SPOTIFY);
     std::hint::black_box(&tools::convert::PLUGIN_CONVERT);
-    std::hint::black_box(&tools::del::PLUGIN_DEL);
+    std::hint::black_box(&tools::exif::PLUGIN_EXIF);
     std::hint::black_box(&tools::hd::PLUGIN_HD);
     std::hint::black_box(&tools::info::PLUGIN_INFO);
     std::hint::black_box(&tools::menu::PLUGIN_MENU);
+    std::hint::black_box(&tools::nobg::PLUGIN_NOBG);
+    std::hint::black_box(&tools::ocr::PLUGIN_OCR);
     std::hint::black_box(&tools::ping::PLUGIN_PING);
+    std::hint::black_box(&tools::qr::PLUGIN_QR);
     std::hint::black_box(&tools::rvo::PLUGIN_RVO);
     std::hint::black_box(&tools::tagall::PLUGIN_TAGALL);
     std::hint::black_box(&owner::clearsession::PLUGIN_CLEARSESSION);
@@ -28,7 +30,6 @@ pub fn link_all() {
     std::hint::black_box(&owner::rfr::PLUGIN_RFR);
     std::hint::black_box(&owner::spyrvo::PLUGIN_SPYRVO);
     std::hint::black_box(&owner::vps::PLUGIN_VPS);
-    std::hint::black_box(&search::google::PLUGIN_GOOGLE);
     std::hint::black_box(&sticker::qc::PLUGIN_QC);
     std::hint::black_box(&sticker::s::PLUGIN_S);
     std::hint::black_box(&sticker::sa::PLUGIN_SA);

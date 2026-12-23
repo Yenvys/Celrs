@@ -1,5 +1,5 @@
 use super::{reply_chunked, run_command_with_timeout};
-use cel_core::{collect_stats, format_bytes, messages};
+use cel_core::{collect_stats, format_bytes, format_duration as fmt_duration, messages, unix_now_secs};
 use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(20);
 const CLEAN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -32,9 +32,9 @@ fn run_quick(bin: &str, args: &[&str], timeout: Duration) -> Result<String, Stri
     let mut cmd = Command::new(bin);
     cmd.args(args);
     let (stdout, stderr, status, timed_out) = run_command_with_timeout(cmd, timeout)
-        .map_err(|e| format!("gagal menjalankan `{bin}`: {e}"))?;
+        .map_err(|e| format!("gagal menjalankan _{bin}_: {e}"))?;
     if timed_out {
-        return Err(format!("`{bin}` timeout ({}s)", timeout.as_secs()));
+        return Err(format!("_{bin}_ timeout ({}s)", timeout.as_secs()));
     }
     let out = String::from_utf8_lossy(&stdout).trim().to_owned();
     let err = String::from_utf8_lossy(&stderr).trim().to_owned();
@@ -50,19 +50,6 @@ fn run_shell_quick(script: &str, timeout: Duration) -> Result<String, String> {
         run_quick("cmd", &["/C", script], timeout)
     } else {
         run_quick("sh", &["-c", script], timeout)
-    }
-}
-
-fn fmt_duration(secs: u64) -> String {
-    let days = secs / 86_400;
-    let hrs = (secs % 86_400) / 3600;
-    let mins = (secs % 3600) / 60;
-    if days > 0 {
-        format!("{days}h {hrs}j {mins}m")
-    } else if hrs > 0 {
-        format!("{hrs}j {mins}m")
-    } else {
-        format!("{mins}m {}s", secs % 60)
     }
 }
 
@@ -199,16 +186,16 @@ fn handle_stat(ctx: &PluginContext) -> BotResult<()> {
     ctx.reply(format!(
         "♯ *VPS MONITOR — {host}*\n\
          > *OS/Kernel:* {kernel} ({})\n\
-         > *IP Lokal:* `{ip_line}` | *Uptime VPS:* {vps_uptime}\n\
-         > *CPU:* {cpu_pct} ({} core) | *Load:* `{load_str}`\n\
+         > *IP Lokal:* _{ip_line}_ | *Uptime VPS:* {vps_uptime}\n\
+         > *CPU:* {cpu_pct} ({} core) | *Load:* _{load_str}_\n\
          > *RAM:* {ram_str}\n\
          > *Swap:* {swap_str}\n\
          > *Disk /:* {disk_str}\n\n\
          ♯ *STATUS BOT*\n\
-         > *PID:* `{}` | *RAM Bot:* {bot_ram}\n\
-         > *Service:* `{svc_status}` | *Uptime Bot:* {}\n\
-         > *Watchdog Alert:* `{watch_str}`\n\
-         > _Ketik `~ help` untuk melihat semua perintah kontrol VPS._",
+         > *PID:* _{}_ | *RAM Bot:* {bot_ram}\n\
+         > *Service:* _{svc_status}_ | *Uptime Bot:* {}\n\
+         > *Watchdog Alert:* _{watch_str}_\n\
+         > _Ketik ~ help untuk melihat semua perintah kontrol VPS._",
         stats.arch,
         stats.cpu_cores,
         std::process::id(),
@@ -237,7 +224,7 @@ fn handle_top(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
             if c.len() >= 5 {
                 let rss_kb = c[3].parse::<u64>().unwrap_or(0);
                 lines.push(format!(
-                    "> • `{}` `{}` — CPU `{}%` | RAM `{}`",
+                    "> • _{}_ _{}_ — CPU _{}%_ | RAM _{}_",
                     c[0],
                     c[4],
                     c[1],
@@ -262,13 +249,13 @@ fn handle_kill(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
     let force = args.iter().any(|a| *a == "-f" || *a == "-9" || *a == "--force");
     let target = args.iter().copied().find(|a| !a.starts_with('-'));
     let Some(target) = target else {
-        return ctx.reply(messages::warn("Contoh: `~ kill <pid|nama>` (tambah `-f` untuk SIGKILL)"));
+        return ctx.reply(messages::warn("Contoh: _~ kill <pid|nama>_ (tambah _-f_ untuk SIGKILL)"));
     };
 
     if let Ok(pid) = target.parse::<u32>() {
         if (pid == 1 || pid == std::process::id()) && !force {
             return ctx.reply(messages::warn(
-                "Target adalah PID sistem/bot sendiri. Tambahkan `-f` jika benar-benar yakin.",
+                "Target adalah PID sistem/bot sendiri. Tambahkan _-f_ jika benar-benar yakin.",
             ));
         }
         let res = if cfg!(unix) {
@@ -278,26 +265,26 @@ fn handle_kill(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
             run_quick("taskkill", &["/PID", &pid.to_string(), "/F"], CMD_TIMEOUT)
         };
         match res {
-            Ok(_) => ctx.reply(messages::ok(&format!("Proses PID `{pid}` dihentikan."))),
-            Err(e) => ctx.reply(messages::error(&format!("Gagal menghentikan PID `{pid}`: {e}"))),
+            Ok(_) => ctx.reply(messages::ok(&format!("Proses PID _{pid}_ dihentikan."))),
+            Err(e) => ctx.reply(messages::error(&format!("Gagal menghentikan PID _{pid}_: {e}"))),
         }
     } else {
         let res = if cfg!(unix) {
             let sig = if force { "-9" } else { "-15" };
-            run_quick("pkill", &[sig, "-f", target], CMD_TIMEOUT)
+            run_quick("pkill", &[sig, "--", target], CMD_TIMEOUT)
         } else {
             run_quick("taskkill", &["/IM", target, "/F"], CMD_TIMEOUT)
         };
         match res {
-            Ok(_) => ctx.reply(messages::ok(&format!("Proses `{target}` dihentikan."))),
-            Err(e) => ctx.reply(messages::error(&format!("Gagal menghentikan `{target}`: {e}"))),
+            Ok(_) => ctx.reply(messages::ok(&format!("Proses _{target}_ dihentikan."))),
+            Err(e) => ctx.reply(messages::error(&format!("Gagal menghentikan _{target}_: {e}"))),
         }
     }
 }
 
 fn handle_svc(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
     if !cfg!(unix) {
-        return ctx.reply(messages::warn("Manajemen `systemd` hanya tersedia di VPS Linux."));
+        return ctx.reply(messages::warn("Manajemen _systemd_ hanya tersedia di VPS Linux."));
     }
     if args.is_empty() {
         let out = run_quick(
@@ -319,10 +306,10 @@ fn handle_svc(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
             if c.len() >= 4 {
                 let unit = c[0].trim_end_matches(".service");
                 let icon = if c[2] == "failed" { "❌" } else { "🟢" };
-                lines.push(format!("> {icon} `{unit}` ({})", c[3]));
+                lines.push(format!("> {icon} _{unit}_ ({})", c[3]));
             }
         }
-        lines.push("\n> _Pakai: `~ svc <start|stop|restart|status> <nama>`_".to_owned());
+        lines.push("\n> _Pakai: ~ svc <start|stop|restart|status> <nama>_".to_owned());
         return ctx.reply(lines.join("\n"));
     }
 
@@ -333,31 +320,31 @@ fn handle_svc(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
         "start" | "stop" | "restart" | "reload" | "status" | "enable" | "disable"
     ) {
         return ctx.reply(messages::warn(
-            "Aksi tidak dikenal. Gunakan `start`, `stop`, `restart`, `status`, `enable`, atau `disable`.",
+            "Aksi tidak dikenal. Gunakan _start_, _stop_, _restart_, _status_, _enable_, atau _disable_.",
         ));
     }
 
     if action == "status" {
-        let out = run_quick("systemctl", &["status", unit, "--no-pager", "-n", "12"], CMD_TIMEOUT)
+        let out = run_quick("systemctl", &["status", "--no-pager", "-n", "12", "--", unit], CMD_TIMEOUT)
             .unwrap_or_else(|e| e);
         return reply_chunked(ctx, &out, true);
     }
 
-    match run_quick("systemctl", &[&action, unit], CMD_TIMEOUT) {
+    match run_quick("systemctl", &[&action, "--", unit], CMD_TIMEOUT) {
         Ok(_) => {
             let state = run_quick("systemctl", &["is-active", unit], CMD_TIMEOUT)
                 .unwrap_or_else(|e| e);
             ctx.reply(messages::ok(&format!(
-                "Service `{unit}` dijalankan (`{action}`). Status: `{state}`"
+                "Service _{unit}_ dijalankan (_{action}_). Status: _{state}_"
             )))
         }
-        Err(e) => ctx.reply(messages::error(&format!("`systemctl {action} {unit}` gagal: {e}"))),
+        Err(e) => ctx.reply(messages::error(&format!("_systemctl {action} {unit}_ gagal: {e}"))),
     }
 }
 
 fn handle_logs(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
     if !cfg!(unix) {
-        return ctx.reply(messages::warn("Log `journalctl` hanya tersedia di VPS Linux."));
+        return ctx.reply(messages::warn("Log _journalctl_ hanya tersedia di VPS Linux."));
     }
     let mut unit = "cel-bot";
     let mut lines_n = 40usize;
@@ -371,7 +358,7 @@ fn handle_logs(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
     let n_str = lines_n.to_string();
     let out = run_quick(
         "journalctl",
-        &["-u", unit, "-n", &n_str, "--no-pager", "-o", "short-iso"],
+        &["-u", unit, "-n", &n_str, "--no-pager", "-o", "short-iso", "--"],
         CMD_TIMEOUT,
     )
     .map_err(cel_plugin_api::BotError::PluginExec)?;
@@ -398,7 +385,7 @@ fn handle_net(ctx: &PluginContext) -> BotResult<()> {
     .unwrap_or_default();
 
     let mut sections = vec![
-        format!("♯ *JARINGAN & KEAMANAN VPS*\n> *IP Publik Keluar:* `{pub_ip}`"),
+        format!("♯ *JARINGAN & KEAMANAN VPS*\n> *IP Publik Keluar:* _{pub_ip}_"),
         format!("♯ *Port Listening*\n```\n{ports}\n```"),
         format!("♯ *Login SSH Terakhir*\n```\n{logins}\n```"),
     ];
@@ -432,56 +419,55 @@ fn handle_clean(ctx: &PluginContext, args: &[&str]) -> BotResult<()> {
     )))
 }
 
+struct DirDropGuard(PathBuf);
+impl Drop for DirDropGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn handle_backup(ctx: &PluginContext) -> BotResult<()> {
     let _ = ctx.react("⏳");
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let stage = std::env::temp_dir().join(format!("cel_bak_{}_{}", std::process::id(), ts));
-    let archive = std::env::temp_dir().join(format!("cel-backup-{ts}.tar.gz"));
-    fs::create_dir_all(&stage)?;
+    let ts = unix_now_secs();
+    let stage = DirDropGuard(std::env::temp_dir().join(format!("cel_bak_{}_{}", std::process::id(), ts)));
+    let archive = std::env::temp_dir().join(format!("cel_backup_{ts}.tar.gz"));
+    fs::create_dir_all(&stage.0)?;
 
     if Path::new(".env").is_file() {
-        let _ = fs::copy(".env", stage.join(".env"));
+        let _ = fs::copy(".env", stage.0.join(".env"));
     }
     if Path::new("data/state.json").is_file() {
-        let _ = fs::copy("data/state.json", stage.join("state.json"));
+        let _ = fs::copy("data/state.json", stage.0.join("state.json"));
     }
     if Path::new("data/wa.db").is_file() {
-        let dst_db = stage.join("wa.db");
+        let dst_db = stage.0.join("wa.db");
+        let escaped_dst = dst_db.to_string_lossy().replace('\'', "''");
         let sqlite_ok = !cfg!(windows)
             && run_quick(
                 "sqlite3",
                 &[
                     "data/wa.db",
-                    &format!(".backup '{}'", dst_db.display()),
+                    &format!(".backup '{escaped_dst}'"),
                 ],
                 CMD_TIMEOUT,
             )
             .is_ok();
         if !sqlite_ok {
             let _ = fs::copy("data/wa.db", &dst_db);
-            let _ = fs::copy("data/wa.db-wal", stage.join("wa.db-wal"));
+            let _ = fs::copy("data/wa.db-wal", stage.0.join("wa.db-wal"));
         }
     }
 
-    let tar_out = Command::new("tar")
-        .args([
-            "-czf",
-            &archive.to_string_lossy(),
-            "-C",
-            &stage.to_string_lossy(),
-            ".",
-        ])
-        .output();
-    let _ = fs::remove_dir_all(&stage);
+    let archive_s = archive.to_string_lossy().into_owned();
+    let stage_s = stage.0.to_string_lossy().into_owned();
+    let tar_res = run_quick("tar", &["-czf", &archive_s, "-C", &stage_s, "."], CLEAN_TIMEOUT);
+    drop(stage);
 
-    match tar_out {
-        Ok(o) if o.status.success() && archive.is_file() => {
+    match tar_res {
+        Ok(_) if archive.is_file() => {
             let sz = fs::metadata(&archive).map(|m| format_bytes(m.len())).unwrap_or_default();
-            let cap = format!("♯ *BACKUP VPS CELRUST*\n> *Ukuran:* {sz}\n> *Isi:* `.env`, `state.json`, `wa.db`");
-            let send_res = ctx.actions.send_local_file(&archive.to_string_lossy(), Some(&cap));
+            let cap = format!("♯ *BACKUP VPS CELRUST*\n> *Ukuran:* {sz}\n> *Isi:* .env, state.json, wa.db");
+            let send_res = ctx.actions.send_local_file(&archive_s, Some(&cap));
             let _ = fs::remove_file(&archive);
             match send_res {
                 Ok(()) => {
@@ -494,13 +480,10 @@ fn handle_backup(ctx: &PluginContext) -> BotResult<()> {
                 }
             }
         }
-        Ok(o) => {
+        Ok(_) => {
             let _ = fs::remove_file(&archive);
             let _ = ctx.react("❌");
-            ctx.reply(messages::error(&format!(
-                "`tar` gagal: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            )))
+            ctx.reply(messages::error("Arsip backup tidak terbentuk."))
         }
         Err(err) => {
             let _ = fs::remove_file(&archive);
@@ -528,7 +511,7 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
                 .collect();
             if jobs.is_empty() {
                 return ctx.reply(messages::warn(
-                    "Belum ada job background.\nPakai: `~ bg run <command>`",
+                    "Belum ada job background.\nPakai: _~ bg run <command>_",
                 ));
             }
             let lines: Vec<String> = jobs
@@ -537,7 +520,7 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
                     let elapsed = fmt_duration(j.started_at.elapsed().as_secs());
                     let short_cmd: String = j.cmd.chars().take(48).collect();
                     format!(
-                        "> • *#{}* (`PID {}`) [{}] ({elapsed})\n>   `{short_cmd}`",
+                        "> • *#{}* (_PID {}_) [{}] ({elapsed})\n>   _{short_cmd}_",
                         j.id, j.pid, j.status
                     )
                 })
@@ -546,7 +529,7 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
         }
         "log" | "logs" => {
             let Some(id) = sub_args.get(1).and_then(|s| s.parse::<u64>().ok()) else {
-                return ctx.reply(messages::warn("Contoh: `~ bg log 1`"));
+                return ctx.reply(messages::warn("Contoh: _~ bg log 1_"));
             };
             let log_path = BG_JOBS
                 .lock()
@@ -562,7 +545,7 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
         }
         "stop" | "kill" => {
             let Some(id) = sub_args.get(1).and_then(|s| s.parse::<u64>().ok()) else {
-                return ctx.reply(messages::warn("Contoh: `~ bg stop 1`"));
+                return ctx.reply(messages::warn("Contoh: _~ bg stop 1_"));
             };
             let pid_opt = BG_JOBS
                 .lock()
@@ -581,7 +564,7 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
                 j.status = "STOPPED".to_owned();
             }
             match res {
-                Ok(_) => ctx.reply(messages::ok(&format!("Job #{id} (PID `{pid}`) dihentikan."))),
+                Ok(_) => ctx.reply(messages::ok(&format!("Job #{id} (PID _{pid}_) dihentikan."))),
                 Err(e) => ctx.reply(messages::error(&format!("Gagal stop job #{id}: {e}"))),
             }
         }
@@ -598,7 +581,7 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
                 raw_after_bg.trim().to_owned()
             };
             if cmd_str.is_empty() {
-                return ctx.reply(messages::warn("Contoh: `~ bg run cargo build --release`"));
+                return ctx.reply(messages::warn("Contoh: _~ bg run cargo build --release_"));
             }
 
             let id = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -622,8 +605,15 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
             {
                 let mut map = BG_JOBS.lock().unwrap_or_else(|e| e.into_inner());
                 while map.len() >= MAX_BG_JOBS {
-                    if let Some(&first_k) = map.keys().next() {
-                        map.remove(&first_k);
+                    let victim = map
+                        .iter()
+                        .find(|(_, j)| j.status != "RUNNING")
+                        .or_else(|| map.iter().next())
+                        .map(|(&k, _)| k);
+                    if let Some(k) = victim {
+                        if let Some(removed) = map.remove(&k) {
+                            let _ = fs::remove_file(&removed.log_path);
+                        }
                     } else {
                         break;
                     }
@@ -644,6 +634,7 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
             let actions = ctx.actions.clone();
             let chat = ctx.msg.caller.chat_jid.clone();
             let cmd_label = cmd_str.clone();
+            // shortcut: uses spawn_background (spawn_blocking) because WaBotActions::send_text requires Handle::current().
             ctx.actions.spawn_background(Box::new(move || {
                 let t0 = Instant::now();
                 let code = child
@@ -671,14 +662,14 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
                     &chat,
                     &format!(
                         "♯ *BACKGROUND JOB #{id} SELESAI*\n\
-                         > *Status:* `{state_str}` ({elapsed})\n\
-                         > *Cmd:* `{cmd_label}`\n\n{body}"
+                         > *Status:* _{state_str}_ ({elapsed})\n\
+                         > *Cmd:* _{cmd_label}_\n\n{body}"
                     ),
                 );
             }));
 
             ctx.reply(messages::ok(&format!(
-                "Job *#{id}* berjalan di background (`PID {pid}`).\n> Cek log: `~ bg log {id}`\n> Stop: `~ bg stop {id}`"
+                "Job *#{id}* berjalan di background (_PID {pid}_).\n> Cek log: _~ bg log {id}_\n> Stop: _~ bg stop {id}_"
             )))
         }
     }
@@ -736,7 +727,7 @@ fn handle_vps(ctx: &PluginContext) -> BotResult<()> {
                 _ => {
                     let cur = if ctx.actions.vps_watch_enabled() { "AKTIF" } else { "NONAKTIF" };
                     ctx.reply(messages::warn(&format!(
-                        "Status Watchdog: *{cur}*\nPakai: `~ watch on` atau `~ watch off`"
+                        "Status Watchdog: *{cur}*\nPakai: _~ watch on_ atau _~ watch off_"
                     )))
                 }
             }
@@ -755,11 +746,11 @@ fn handle_vps(ctx: &PluginContext) -> BotResult<()> {
                 "~ backup — Unduh arsip .env, state.json & wa.db",
                 "~ watch <on|off> — Auto alert resource & login SSH",
             ],
-            &["Shorthand `~` langsung aktif tanpa prefix (seperti `>` & `$`), khusus Owner."],
+            &["Shorthand _~_ langsung aktif tanpa prefix (seperti _>_ & _$_), khusus Owner."],
             "Kontrol Penuh VPS",
         )),
         other => ctx.reply(messages::warn(&format!(
-            "Subcommand `{other}` tidak dikenal. Ketik `~ help` untuk daftar kontrol VPS."
+            "Subcommand _{other}_ tidak dikenal. Ketik _~ help_ untuk daftar kontrol VPS."
         ))),
     }
 }

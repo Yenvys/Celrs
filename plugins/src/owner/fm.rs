@@ -117,16 +117,25 @@ pub fn resolve_path(cwd: &Path, home: &Path, prev: Option<&Path>, raw: &str) -> 
     }
 }
 
-pub fn fmt_size(bytes: u64) -> String {
-    if bytes >= 1_073_741_824 {
-        format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
-    } else if bytes >= 1_048_576 {
-        format!("{:.2} MB", bytes as f64 / 1_048_576.0)
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
+pub use cel_core::format_bytes as fmt_size;
+
+fn split_tail_after_first_token(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(q) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let rest = &trimmed[1..];
+        if let Some(end) = rest.find(q) {
+            return rest[end + 1..].trim_start();
+        }
     }
+    trimmed
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, r)| r)
+}
+
+fn is_dangerous_rm_target(target: &Path, home: &Path) -> bool {
+    target.as_os_str().is_empty()
+        || target.parent().is_none()
+        || target == home
 }
 
 fn fmt_time_wib(t: SystemTime) -> String {
@@ -207,7 +216,11 @@ fn build_tree(
     };
     let mut entries: Vec<_> = rd
         .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            !s.starts_with('.') && !matches!(s.as_ref(), "target" | "node_modules")
+        })
         .collect();
     entries.sort_by(|a, b| {
         let ad = a.file_type().map(|t| !t.is_dir()).unwrap_or(true);
@@ -251,7 +264,7 @@ fn build_tree(
 fn read_text_preview(path: &Path, max_bytes: usize) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|e| format!("gagal baca metadata: {e}"))?;
     if meta.is_dir() {
-        return Err("target adalah direktori, gunakan `ls`".to_owned());
+        return Err("target adalah direktori, gunakan _ls_".to_owned());
     }
     let mut f = fs::File::open(path).map_err(|e| format!("gagal membuka file: {e}"))?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes + 1));
@@ -266,7 +279,7 @@ fn read_text_preview(path: &Path, max_bytes: usize) -> Result<String, String> {
     }
     if buf.iter().take(1024).any(|&b| b == 0) {
         return Err(format!(
-            "file biner ({}), gunakan `.getfile` untuk mengunduh",
+            "file biner ({}), gunakan _.getfile_ untuk mengunduh",
             fmt_size(meta.len())
         ));
     }
@@ -322,7 +335,7 @@ fn cmd_ls(cwd: &Path, home: &Path, prev: Option<&Path>, args: &[String]) -> BotR
     if path.is_file() {
         let meta = fs::metadata(&path)?;
         return Ok(format!(
-            "♯ *FILE MANAGER (ls)*\n> 📄 `{}` — {}",
+            "♯ *FILE MANAGER (ls)*\n> 📄 _{}_ — {}",
             path.display(),
             fmt_size(meta.len())
         ));
@@ -351,8 +364,8 @@ fn cmd_ls(cwd: &Path, home: &Path, prev: Option<&Path>, args: &[String]) -> BotR
     let total_dirs = dirs.len();
     let total_files = files.len();
     let mut out = vec![
-        format!("♯ *FILE MANAGER (`ls`)*"),
-        format!("> *Path:* `{}`", path.display()),
+        format!("♯ *FILE MANAGER (_ls_)*"),
+        format!("> *Path:* _{}_", path.display()),
         format!("> *Total:* {total_dirs} folder, {total_files} file"),
         String::new(),
     ];
@@ -362,14 +375,14 @@ fn cmd_ls(cwd: &Path, home: &Path, prev: Option<&Path>, args: &[String]) -> BotR
         if shown >= MAX_LS_ITEMS {
             break;
         }
-        out.push(format!("> 📁 `{d}/`"));
+        out.push(format!("> 📁 _{d}/_"));
         shown += 1;
     }
     for (f, sz) in files {
         if shown >= MAX_LS_ITEMS {
             break;
         }
-        out.push(format!("> 📄 `{f}` ({})", fmt_size(sz)));
+        out.push(format!("> 📄 _{f}_ ({})", fmt_size(sz)));
         shown += 1;
     }
     let total = total_dirs + total_files;
@@ -416,7 +429,7 @@ fn save_media_to_dest(
         Ok((saved_path, bytes)) => {
             let _ = ctx.react("✅");
             ctx.reply(messages::ok(&format!(
-                "Media disimpan ({}) ke `{saved_path}`",
+                "Media disimpan ({}) ke _{saved_path}_",
                 fmt_size(bytes as u64)
             )))
         }
@@ -472,9 +485,9 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     "savefile [sub/nama]",
                 ],
                 &[
-                    &format!("Working directory saat ini: `{cwd_disp}`"),
-                    "Semua perintah di atas bisa langsung dipanggil tanpa `fm` (misal `.ls`, `.cd ..`).",
-                    "Reply media dengan `.getfile` / `.savefile [sub/]` untuk simpan ke `data/Doc`.",
+                    &format!("Working directory saat ini: _{cwd_disp}_"),
+                    "Semua perintah di atas bisa langsung dipanggil tanpa _fm_ (misal _.ls_, _.cd .._).",
+                    "Reply media dengan _.getfile_ / _.savefile [sub/]_ untuk simpan ke _data/Doc_.",
                 ],
                 "Linux-Style File Manager",
             ));
@@ -496,18 +509,18 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
     match subcmd.as_str() {
         "pwd" => ctx.reply(messages::section(
             "CURRENT DIRECTORY",
-            &[format!("> `{}`", cwd.display())],
+            &[format!("> _{}_", cwd.display())],
         )),
         "ls" | "dir" => match cmd_ls(&cwd, &home, prev.as_deref(), &args) {
             Ok(txt) => reply_chunked(ctx, &txt, false),
-            Err(err) => ctx.reply(messages::error(&format!("`ls` gagal: {err}"))),
+            Err(err) => ctx.reply(messages::error(&format!("_ls_ gagal: {err}"))),
         },
         "cd" => {
             let target_raw = args.first().map(String::as_str).unwrap_or("~");
             let next = resolve_path(&cwd, &home, prev.as_deref(), target_raw);
             if !next.is_dir() {
                 return ctx.reply(messages::error(&format!(
-                    "Direktori tidak ditemukan: `{}`",
+                    "Direktori tidak ditemukan: _{}_",
                     next.display()
                 )));
             }
@@ -516,14 +529,14 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             st.prev = Some(st.cwd.clone());
             st.cwd = canonical.clone();
             ctx.reply(messages::ok(&format!(
-                "Pindah ke: `{}`",
+                "Pindah ke: _{}_",
                 canonical.display()
             )))
         }
         "cat" => {
             let Some(file_arg) = args.first() else {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}cat Cargo.toml`",
+                    "Contoh: _{}cat Cargo.toml_",
                     ctx.prefix
                 )));
             };
@@ -537,7 +550,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             let (n, file_opt) = parse_line_count_and_path(&args);
             let Some(file_arg) = file_opt else {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}{subcmd} -n 20 file.txt`",
+                    "Contoh: _{}{subcmd} -n 20 file.txt_",
                     ctx.prefix
                 )));
             };
@@ -559,7 +572,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             let paths: Vec<_> = args.iter().filter(|a| !a.starts_with('-')).collect();
             if paths.is_empty() {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}mkdir folder_baru`",
+                    "Contoh: {}mkdir folder_baru",
                     ctx.prefix
                 )));
             }
@@ -567,14 +580,14 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             for p in paths {
                 let target = resolve_path(&cwd, &home, prev.as_deref(), p);
                 fs::create_dir_all(&target)?;
-                created.push(format!("> 📁 `{}`", target.display()));
+                created.push(format!("> 📁 _{}_", target.display()));
             }
             ctx.reply(messages::section("DIREKTORI DIBUAT", &created))
         }
         "touch" => {
             if args.is_empty() {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}touch catatan.txt`",
+                    "Contoh: _{}touch catatan.txt_",
                     ctx.prefix
                 )));
             }
@@ -582,23 +595,20 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             for p in &args {
                 let target = resolve_path(&cwd, &home, prev.as_deref(), p);
                 let _ = OpenOptions::new().create(true).write(true).open(&target)?;
-                done.push(format!("> 📄 `{}`", target.display()));
+                done.push(format!("> 📄 _{}_", target.display()));
             }
             ctx.reply(messages::section("FILE DISENTUH", &done))
         }
         "write" => {
             let Some(file_arg) = args.first() else {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}write notes.txt isi teks` (atau reply pesan teks)",
+                    "Contoh: _{}write notes.txt isi teks_ (atau reply pesan teks)",
                     ctx.prefix
                 )));
             };
             let target = resolve_path(&cwd, &home, prev.as_deref(), file_arg);
-            // Preserve exact content after first whitespace-delimited filename token if unquoted
-            let inline = rest_raw
-                .split_once(char::is_whitespace)
-                .map(|(_, r)| r)
-                .unwrap_or("");
+            // Preserve exact content after first filename token (supports quoted filenames with spaces)
+            let inline = split_tail_after_first_token(rest_raw);
             let content = if !inline.is_empty() {
                 inline.to_owned()
             } else if let Some(q) = &ctx.msg.quoted
@@ -617,7 +627,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             }
             fs::write(&target, content.as_bytes())?;
             ctx.reply(messages::ok(&format!(
-                "Menulis {} ke `{}`",
+                "Menulis {} ke _{}_",
                 fmt_size(content.len() as u64),
                 target.display()
             )))
@@ -627,7 +637,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             let paths: Vec<_> = args.iter().filter(|a| !a.starts_with('-')).collect();
             if paths.len() < 2 {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}cp [-r] sumber tujuan`",
+                    "Contoh: _{}cp [-r] sumber tujuan_",
                     ctx.prefix
                 )));
             }
@@ -638,20 +648,25 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             {
                 dst = dst.join(name);
             }
+            if let Some(parent) = dst.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
             if src.is_dir() {
                 if !recursive {
-                    return ctx.reply(messages::warn("Gunakan flag `-r` untuk menyalin direktori."));
+                    return ctx.reply(messages::warn("Gunakan flag _-r_ untuk menyalin direktori."));
                 }
                 let count = copy_dir_recursive(&src, &dst)?;
                 ctx.reply(messages::ok(&format!(
-                    "Direktori disalin ({count} file): `{}` -> `{}`",
+                    "Direktori disalin ({count} file): _{}_ -> _{}_",
                     src.display(),
                     dst.display()
                 )))
             } else {
                 let bytes = fs::copy(&src, &dst)?;
                 ctx.reply(messages::ok(&format!(
-                    "Disalin ({}): `{}` -> `{}`",
+                    "Disalin ({}): _{}_ -> _{}_",
                     fmt_size(bytes),
                     src.display(),
                     dst.display()
@@ -662,7 +677,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             let paths: Vec<_> = args.iter().filter(|a| !a.starts_with('-')).collect();
             if paths.len() < 2 {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}mv sumber tujuan`",
+                    "Contoh: _{}mv sumber tujuan_",
                     ctx.prefix
                 )));
             }
@@ -684,7 +699,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                 }
             }
             ctx.reply(messages::ok(&format!(
-                "Dipindahkan: `{}` -> `{}`",
+                "Dipindahkan: _{}_ -> _{}_",
                 src.display(),
                 dst.display()
             )))
@@ -696,25 +711,31 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             let paths: Vec<_> = args.iter().filter(|a| !a.starts_with('-')).collect();
             if paths.is_empty() {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}rm file.txt` atau `{}rm -rf folder`",
+                    "Contoh: _{}rm file.txt_ atau _{}rm -rf folder_",
                     ctx.prefix, ctx.prefix
                 )));
             }
             let mut deleted = Vec::new();
             for p in paths {
                 let target = resolve_path(&cwd, &home, prev.as_deref(), p);
+                if is_dangerous_rm_target(&target, &home) {
+                    return ctx.reply(messages::warn(&format!(
+                        "Ditolak: _{}_ adalah direktori root/base bot.",
+                        target.display()
+                    )));
+                }
                 if target.is_dir() {
                     if !recursive {
                         return ctx.reply(messages::warn(&format!(
-                            "`{}` adalah direktori. Gunakan `-rf` untuk menghapus rekursif.",
+                            "_{}_ adalah direktori. Gunakan _-rf_ untuk menghapus rekursif.",
                             target.display()
                         )));
                     }
                     fs::remove_dir_all(&target)?;
-                    deleted.push(format!("> 🗑️ `{}/`", target.display()));
+                    deleted.push(format!("> 🗑️ _{}/_", target.display()));
                 } else {
                     fs::remove_file(&target)?;
-                    deleted.push(format!("> 🗑️ `{}`", target.display()));
+                    deleted.push(format!("> 🗑️ _{}_", target.display()));
                 }
             }
             ctx.reply(messages::section("DIHAPUS", &deleted))
@@ -722,7 +743,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
         "stat" => {
             let Some(p) = args.first() else {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}stat Cargo.toml`",
+                    "Contoh: _{}stat Cargo.toml_",
                     ctx.prefix
                 )));
             };
@@ -747,7 +768,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             ctx.reply(messages::section(
                 "STATISTIK FILE",
                 &[
-                    format!("> *Path:* `{}`", target.display()),
+                    format!("> *Path:* _{}_", target.display()),
                     format!("> *Tipe:* {kind}"),
                     format!("> *Ukuran:* {} ({} B)", fmt_size(meta.len()), meta.len()),
                     format!("> *Izin:* {perm}"),
@@ -768,7 +789,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             ctx.reply(messages::section(
                 "DISK USAGE (du)",
                 &[
-                    format!("> *Path:* `{}`", target.display()),
+                    format!("> *Path:* _{}_", target.display()),
                     format!("> *Total Ukuran:* {}", fmt_size(bytes)),
                     format!("> *Isi:* {dirs} folder, {files} file"),
                 ],
@@ -804,7 +825,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             let (root, pattern) = match paths.as_slice() {
                 [] => {
                     return ctx.reply(messages::warn(&format!(
-                        "Contoh: `{}find sticker` atau `{}find crates Cargo`",
+                        "Contoh: _{}find sticker_ atau _{}find crates Cargo_",
                         ctx.prefix, ctx.prefix
                     )));
                 }
@@ -827,7 +848,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     if name.contains(&pattern) {
                         let rel = p.strip_prefix(&root).unwrap_or(&p);
                         let suffix = if is_dir { "/" } else { "" };
-                        hits.push(format!("> `{}{suffix}`", rel.display()));
+                        hits.push(format!("> _{}{suffix}_", rel.display()));
                         if hits.len() >= MAX_FIND_HITS {
                             break;
                         }
@@ -842,11 +863,11 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             }
             if hits.is_empty() {
                 ctx.reply(messages::warn(&format!(
-                    "Tidak ada kecocokan untuk `{pattern}`."
+                    "Tidak ada kecocokan untuk _{pattern}_."
                 )))
             } else {
                 let count = hits.len();
-                let mut body = vec![format!("> *Root:* `{}` ({count} hasil)", root.display())];
+                let mut body = vec![format!("> *Root:* _{}_ ({count} hasil)", root.display())];
                 body.extend(hits);
                 ctx.reply(messages::section("HASIL PENCARIAN (find)", &body))
             }
@@ -872,19 +893,19 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
 
             let Some(p) = args.first() else {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}getfile laporan.pdf` atau reply media dengan `{}getfile [sub/nama]`",
+                    "Contoh: _{}getfile laporan.pdf_ atau reply media dengan _{}getfile [sub/nama]_",
                     ctx.prefix, ctx.prefix
                 )));
             };
             let target = resolve_path(&cwd, &home, prev.as_deref(), p);
             if !target.is_file() {
                 return ctx.reply(messages::error(&format!(
-                    "File tidak ditemukan: `{}`",
+                    "File tidak ditemukan: _{}_",
                     target.display()
                 )));
             }
             let _ = ctx.react("⏳");
-            let cap = format!("📄 `{}`", target.display());
+            let cap = format!("📄 _{}_", target.display());
             match ctx
                 .actions
                 .send_local_file(&target.to_string_lossy(), Some(&cap))
@@ -907,7 +928,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             args.first().map(String::as_str),
         ),
         other => ctx.reply(messages::warn(&format!(
-            "Sub-perintah `{other}` tidak dikenal. Ketik `{}fm` untuk melihat daftar perintah.",
+            "Sub-perintah _{other}_ tidak dikenal. Ketik _{}fm_ untuk melihat daftar perintah.",
             ctx.prefix
         ))),
     }
@@ -939,7 +960,16 @@ mod tests {
     fn formats_human_sizes() {
         assert_eq!(fmt_size(500), "500 B");
         assert_eq!(fmt_size(2048), "2.0 KB");
-        assert_eq!(fmt_size(5 * 1024 * 1024), "5.00 MB");
+        assert_eq!(fmt_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn splits_tail_after_quoted_filename_and_guards_rm() {
+        assert_eq!(split_tail_after_first_token("\"my note.txt\" hello world"), "hello world");
+        assert_eq!(split_tail_after_first_token("note.txt hi"), "hi");
+        assert!(is_dangerous_rm_target(Path::new("/"), Path::new("/data/Doc")));
+        assert!(is_dangerous_rm_target(Path::new("/data/Doc"), Path::new("/data/Doc")));
+        assert!(!is_dangerous_rm_target(Path::new("/data/Doc/a.txt"), Path::new("/data/Doc")));
     }
 
     #[test]

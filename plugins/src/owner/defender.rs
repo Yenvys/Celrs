@@ -61,12 +61,12 @@ fn handle_defender(ctx: &PluginContext) -> BotResult<()> {
         Some("maxchars") | Some("max") => {
             let Some(val) = arg1.and_then(|s| s.parse::<usize>().ok()) else {
                 return ctx.reply(messages::warn(&format!(
-                    "Contoh: `{}{} maxchars 60000` (rentang 5000..250000)",
+                    "Contoh: _{}{} maxchars 60000_ (rentang 5000..250000)",
                     ctx.prefix, ctx.command
                 )));
             };
             if !(5_000..=250_000).contains(&val) {
-                return ctx.reply(messages::warn("Nilai `maxchars` harus antara `5000` dan `250000`."));
+                return ctx.reply(messages::warn("Nilai _maxchars_ harus antara _5000_ dan _250000_."));
             }
             cfg.max_text_chars = val;
             ctx.actions.set_defense_config(cfg)?;
@@ -79,7 +79,7 @@ fn handle_defender(ctx: &PluginContext) -> BotResult<()> {
             let next = parse_bool(arg2);
             let Some(val) = next else {
                 return ctx.reply(messages::warn(&format!(
-                    "Pakai: `{}{} set <block|delete|kick|notif|flood> <on|off>`",
+                    "Pakai: _{}{} set <block|delete|kick|notif|flood> <on|off>_",
                     ctx.prefix, ctx.command
                 )));
             };
@@ -106,7 +106,7 @@ fn handle_defender(ctx: &PluginContext) -> BotResult<()> {
                 }
                 _ => {
                     return ctx.reply(messages::warn(
-                        "Opsi tidak dikenal. Pilih: `block`, `delete`, `kick`, `notif`, atau `flood`.",
+                        "Opsi tidak dikenal. Pilih: _block_, _delete_, _kick_, _notif_, atau _flood_.",
                     ));
                 }
             };
@@ -119,7 +119,7 @@ fn handle_defender(ctx: &PluginContext) -> BotResult<()> {
         _ => {
             let stats_line = if status.blocked_count > 0 {
                 format!(
-                    "\n> *Serangan Diblokir:* {} (terakhir: `{}` oleh `{}`)",
+                    "\n> *Serangan Diblokir:* {} (terakhir: _{}_ oleh _{}_)",
                     status.blocked_count, status.last_reason, status.last_sender
                 )
             } else {
@@ -130,17 +130,17 @@ fn handle_defender(ctx: &PluginContext) -> BotResult<()> {
                 "♯ *DEFENDER — Anti-Bug & Virtex*\n\
                  > *Status:* *{}*{stats_line}\n\n\
                  ♯ *Pengaturan Tindakan*\n\
-                 > *Block Pengirim:* `{}` | *Hapus Pesan:* `{}`\n\
-                 > *Kick Grup:* `{}` | *Notif Owner:* `{}`\n\
-                 > *Anti-Flood:* `{}` | *Max Teks:* `{}`\n\
-                 > *Whitelist Nomor:* `{}` nomor | *Whitelist Status:* `{}` tipe\n\n\
+                 > *Block Pengirim:* _{}_ | *Hapus Pesan:* _{}_\n\
+                 > *Kick Grup:* _{}_ | *Notif Owner:* _{}_\n\
+                 > *Anti-Flood:* _{}_ | *Max Teks:* _{}_\n\
+                 > *Whitelist Nomor:* _{}_ nomor | *Whitelist Status:* _{}_ tipe\n\n\
                  ♯ *Perintah Atur*\n\
-                 > • `{}{} on` / `off`\n\
-                 > • `{}{} set <block|delete|kick|notif|flood> <on|off>`\n\
-                 > • `{}{} maxchars <5000..250000>`\n\
-                 > • `{}whitelist <add|del|list|clear> [nomor/reply]`\n\
-                 > • `{}skip <add|del> <tipe>`\n\
-                 > • `{}{} reset`",
+                 > • _{}{} on_ / _off_\n\
+                 > • _{}{} set <block|delete|kick|notif|flood> <on|off>_\n\
+                 > • _{}{} maxchars <5000..250000>_\n\
+                 > • _{}whitelist <add|del|list|clear> [nomor/reply]_\n\
+                 > • _{}skip <add|del> <tipe>_\n\
+                 > • _{}{} reset_",
                 flag(cfg.active),
                 flag(cfg.auto_block),
                 flag(cfg.auto_delete),
@@ -175,7 +175,7 @@ fn handle_skip(
         Some("add") | Some("+") => {
             let Some(ty) = target.filter(|s| !s.is_empty()) else {
                 return ctx.reply(messages::warn(&format!(
-                    "Pakai: `{}skip add <tipe>` (contoh: `audioMessage`)",
+                    "Pakai: _{}skip add <tipe>_ (contoh: _audioMessage_)",
                     ctx.prefix
                 )));
             };
@@ -184,20 +184,20 @@ fn handle_skip(
                 ctx.actions.set_defense_config(cfg.clone())?;
             }
             ctx.reply(messages::ok(&format!(
-                "Tipe status `{ty}` ditambahkan ke whitelist."
+                "Tipe status _{ty}_ ditambahkan ke whitelist."
             )))
         }
         Some("del") | Some("delete") | Some("remove") | Some("-") => {
             let Some(ty) = target.filter(|s| !s.is_empty()) else {
                 return ctx.reply(messages::warn(&format!(
-                    "Pakai: `{}skip del <tipe>`",
+                    "Pakai: _{}skip del <tipe>_",
                     ctx.prefix
                 )));
             };
             cfg.allow_status.retain(|t| t != ty);
             ctx.actions.set_defense_config(cfg.clone())?;
             ctx.reply(messages::ok(&format!(
-                "Tipe status `{ty}` dihapus dari whitelist."
+                "Tipe status _{ty}_ dihapus dari whitelist."
             )))
         }
         _ => {
@@ -206,14 +206,14 @@ fn handle_skip(
             } else {
                 cfg.allow_status
                     .iter()
-                    .map(|t| format!("> • `{t}`"))
+                    .map(|t| format!("> • _{t}_"))
                     .collect::<Vec<_>>()
                     .join("\n")
             };
             ctx.reply(format!(
                 "♯ *WHITELIST TIPE STATUS*\n{list}\n\n\
-                 > • `{}skip add <tipe>`\n\
-                 > • `{}skip del <tipe>`",
+                 > • _{}skip add <tipe>_\n\
+                 > • _{}skip del <tipe>_",
                 ctx.prefix, ctx.prefix
             ))
         }
@@ -252,7 +252,7 @@ fn handle_whitelist(
             let nums = collect_whitelist_numbers(ctx, rest);
             if nums.is_empty() {
                 return ctx.reply(messages::warn(&format!(
-                    "Masukkan nomor atau reply pesan target.\nContoh: `{}whitelist add 628123456789` atau `{}wl add 08123456789`",
+                    "Masukkan nomor atau reply pesan target.\nContoh: _{}whitelist add 628123456789_ atau _{}wl add 08123456789_",
                     ctx.prefix, ctx.prefix
                 )));
             }
@@ -261,7 +261,7 @@ fn handle_whitelist(
                 if !cfg.whitelist.contains(&n) {
                     cfg.whitelist.push(n.clone());
                 }
-                added.push(format!("`{n}`"));
+                added.push(format!("_{n}_"));
             }
             ctx.actions.set_defense_config(cfg.clone())?;
             let _ = ctx.react("✅");
@@ -274,7 +274,7 @@ fn handle_whitelist(
             let nums = collect_whitelist_numbers(ctx, rest);
             if nums.is_empty() {
                 return ctx.reply(messages::warn(&format!(
-                    "Masukkan nomor atau reply pesan target.\nContoh: `{}whitelist del 628123456789`",
+                    "Masukkan nomor atau reply pesan target.\nContoh: _{}whitelist del 628123456789_",
                     ctx.prefix
                 )));
             }
@@ -283,7 +283,7 @@ fn handle_whitelist(
             let _ = ctx.react("✅");
             ctx.reply(messages::ok(&format!(
                 "Nomor dihapus dari whitelist Defense: {}",
-                nums.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+                nums.iter().map(|n| format!("_{n}_")).collect::<Vec<_>>().join(", ")
             )))
         }
         Some("clear") | Some("reset") => {
@@ -300,15 +300,15 @@ fn handle_whitelist(
                 cfg.whitelist
                     .iter()
                     .enumerate()
-                    .map(|(i, n)| format!("> {}. `{n}`", i + 1))
+                    .map(|(i, n)| format!("> {}. _{n}_", i + 1))
                     .collect::<Vec<_>>()
                     .join("\n")
             };
             ctx.reply(format!(
                 "♯ *WHITELIST NOMOR DEFENSE ({})*\n{list}\n\n\
-                 > • `{}whitelist add <nomor|reply>`\n\
-                 > • `{}whitelist del <nomor|reply>`\n\
-                 > • `{}whitelist clear`",
+                 > • _{}whitelist add <nomor|reply>_\n\
+                 > • _{}whitelist del <nomor|reply>_\n\
+                 > • _{}whitelist clear_",
                 cfg.whitelist.len(),
                 ctx.prefix,
                 ctx.prefix,

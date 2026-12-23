@@ -37,6 +37,26 @@ pub fn extract_status(url: &str) -> Option<(String, String)> {
     (!id.is_empty()).then_some((user, id))
 }
 
+fn download_x_items(list: &[Value]) -> Vec<MediaItem> {
+    let mut items = Vec::new();
+    for m in list.iter().take(15) {
+        let Some(u) = m["url"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let is_video = matches!(m["type"].as_str(), Some("video" | "gif"));
+        if let Ok(raw) = get_bytes(u, &[], MAX_MEDIA_BYTES)
+            && !raw.is_empty()
+        {
+            items.push(MediaItem {
+                bytes: if is_video { ensure_mp4_faststart(&raw) } else { raw },
+                is_video,
+                mime: is_video.then(|| "video/mp4".to_owned()),
+            });
+        }
+    }
+    items
+}
+
 fn resolve_via_fx(user: &str, id: &str) -> BotResult<ResolvedDownload> {
     let resp = get_text(&format!("https://api.fxtwitter.com/{user}/status/{id}"), &[])?;
     if resp.status >= 400 {
@@ -48,25 +68,10 @@ fn resolve_via_fx(user: &str, id: &str) -> BotResult<ResolvedDownload> {
         .as_str()
         .map(|s| format!("@{s}"));
     let title = tweet["text"].as_str().map(ToOwned::to_owned);
-
-    let mut items = Vec::new();
-    if let Some(all) = tweet["media"]["all"].as_array() {
-        for m in all.iter().take(15) {
-            let Some(u) = m["url"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let is_video = matches!(m["type"].as_str(), Some("video" | "gif"));
-            if let Ok(raw) = get_bytes(u, &[], MAX_MEDIA_BYTES)
-                && !raw.is_empty()
-            {
-                items.push(MediaItem {
-                    bytes: if is_video { ensure_mp4_faststart(&raw) } else { raw },
-                    is_video,
-                    mime: is_video.then(|| "video/mp4".to_owned()),
-                });
-            }
-        }
-    }
+    let items = tweet["media"]["all"]
+        .as_array()
+        .map(|a| download_x_items(a))
+        .unwrap_or_default();
     if items.is_empty() {
         return Err(BotError::Download("fxtwitter tidak menemukan media".to_owned()));
     }
@@ -90,25 +95,10 @@ fn resolve_via_vx(user: &str, id: &str) -> BotResult<ResolvedDownload> {
     let json: Value = serde_json::from_str(&resp.body)?;
     let author = json["user_screen_name"].as_str().map(|s| format!("@{s}"));
     let title = json["text"].as_str().map(ToOwned::to_owned);
-
-    let mut items = Vec::new();
-    if let Some(arr) = json["media_extended"].as_array() {
-        for m in arr.iter().take(15) {
-            let Some(u) = m["url"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let is_video = matches!(m["type"].as_str(), Some("video" | "gif"));
-            if let Ok(raw) = get_bytes(u, &[], MAX_MEDIA_BYTES)
-                && !raw.is_empty()
-            {
-                items.push(MediaItem {
-                    bytes: if is_video { ensure_mp4_faststart(&raw) } else { raw },
-                    is_video,
-                    mime: is_video.then(|| "video/mp4".to_owned()),
-                });
-            }
-        }
-    }
+    let items = json["media_extended"]
+        .as_array()
+        .map(|a| download_x_items(a))
+        .unwrap_or_default();
     if items.is_empty() {
         return Err(BotError::Download("vxtwitter tidak menemukan media".to_owned()));
     }

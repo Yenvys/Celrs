@@ -43,7 +43,7 @@ fn handle_spyrvo(ctx: &PluginContext) -> BotResult<()> {
                 &format!("{} off (matikan auto-tangkap view-once)", ctx.command),
             ],
             &[&format!(
-                "Status SpyRVO Global saat ini: `{}`",
+                "Status SpyRVO Global saat ini: _{}_",
                 if status.global_enabled { "AKTIF" } else { "NONAKTIF" }
             )],
             "SpyRVO Global (Grup & Private)",

@@ -51,12 +51,12 @@ pub fn format_usage(
         "♯ *FORMAT PENGGUNAAN*".to_owned(),
         format!("_{title}_"),
         String::new(),
-        format!("> *Perintah:* `{prefix}{cmd_usage}`"),
+        format!("> *Perintah:* _{prefix}{cmd_usage}_"),
     ];
     if !examples.is_empty() {
         lines.push("> *Contoh:*".to_owned());
         for ex in examples {
-            lines.push(format!("> • `{prefix}{ex}`"));
+            lines.push(format!("> • _{prefix}{ex}_"));
         }
     }
     if !notes.is_empty() {

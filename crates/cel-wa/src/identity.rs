@@ -106,9 +106,9 @@ pub fn format_actor_label(push_name: &str, resolved: &ResolvedIdentity) -> Strin
         resolved.jid.as_str()
     };
     if safe_name.is_empty() {
-        format!("`{safe_jid}`")
+        format!("_{safe_jid}_")
     } else {
-        format!("{safe_name} (`{safe_jid}`)")
+        format!("{safe_name} (_{safe_jid}_)")
     }
 }
 
@@ -124,9 +124,9 @@ mod tests {
         };
         assert_eq!(
             format_actor_label("Budi", &id),
-            "Budi (`628123456789@s.whatsapp.net`)"
+            "Budi (_628123456789@s.whatsapp.net_)"
         );
-        assert_eq!(format_actor_label("", &id), "`628123456789@s.whatsapp.net`");
+        assert_eq!(format_actor_label("", &id), "_628123456789@s.whatsapp.net_");
     }
 
     #[test]
