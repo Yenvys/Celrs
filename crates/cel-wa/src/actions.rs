@@ -59,6 +59,16 @@ impl WaBotActions {
         tokio::task::block_in_place(|| Handle::current().block_on(fut))
     }
 
+    fn format_target_label(&self, jid: &str) -> String {
+        if jid.ends_with("@g.us")
+            && let Some(name) =
+                self.block_on(crate::roster::resolve_group_subject(&self.msg_ctx.client, jid))
+        {
+            return format!("{jid} | {name}");
+        }
+        jid.to_owned()
+    }
+
     fn ensure_send_allowed(&self, chat: &str) -> BotResult<()> {
         if !self.ban.may_send(chat, Instant::now()) {
             return Err(BotError::WhatsApp(
@@ -238,6 +248,17 @@ impl BotActions for WaBotActions {
 
     fn set_spyrvo_global(&self, enabled: bool) -> BotResult<()> {
         self.state.set_spyrvo_global(enabled)
+    }
+
+    fn spyrvo_target(&self) -> String {
+        match self.state.spyrvo_target() {
+            Some(jid) => self.format_target_label(&jid),
+            None => "PC Owner (default)".to_owned(),
+        }
+    }
+
+    fn set_spyrvo_target(&self, target: Option<String>) -> BotResult<()> {
+        self.state.set_spyrvo_target(target)
     }
 
     fn defense_status(&self) -> DefenseStatus {
@@ -449,11 +470,15 @@ impl BotActions for WaBotActions {
     }
 
     fn claude_watch_target(&self) -> String {
-        let jid = crate::runner::CLAUDE_WATCH_TARGET_JID;
-        match self.block_on(crate::roster::resolve_group_subject(&self.msg_ctx.client, jid)) {
-            Some(name) => format!("{jid} | {name}"),
-            None => jid.to_owned(),
-        }
+        let custom = self.state.claude_watch_target();
+        let jid = custom
+            .as_deref()
+            .unwrap_or(crate::runner::CLAUDE_WATCH_TARGET_JID);
+        self.format_target_label(jid)
+    }
+
+    fn set_claude_watch_target(&self, target: Option<String>) -> BotResult<()> {
+        self.state.set_claude_watch_target(target)
     }
 
     fn claude_watch_x_status(&self) -> &'static str {

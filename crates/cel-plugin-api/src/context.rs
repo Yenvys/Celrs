@@ -79,6 +79,14 @@ pub trait BotActions: Send + Sync {
             "pengaturan spyrvo tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    fn spyrvo_target(&self) -> String {
+        "PC Owner (default)".to_owned()
+    }
+    fn set_spyrvo_target(&self, _target: Option<String>) -> BotResult<()> {
+        Err(cel_types::BotError::Store(
+            "pengaturan target spyrvo tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn defense_status(&self) -> DefenseStatus {
         DefenseStatus::default()
     }
@@ -165,6 +173,11 @@ pub trait BotActions: Send + Sync {
     }
     fn claude_watch_target(&self) -> String {
         "120363414081933691@g.us".to_owned()
+    }
+    fn set_claude_watch_target(&self, _target: Option<String>) -> BotResult<()> {
+        Err(cel_types::BotError::Store(
+            "pengaturan target watcher Claude tidak tersedia di konteks ini".to_owned(),
+        ))
     }
     fn claude_watch_x_status(&self) -> &'static str {
         "OFF"

@@ -19,6 +19,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub spyrvo_chats: HashSet<String>,
     #[serde(default)]
+    pub spyrvo_target: Option<String>,
+    #[serde(default)]
     pub defense: DefenseConfig,
     #[serde(default)]
     pub prefixes: Option<Vec<String>>,
@@ -28,6 +30,8 @@ pub struct PersistedState {
     pub vps_watch: bool,
     #[serde(default)]
     pub claude_watch: bool,
+    #[serde(default)]
+    pub claude_watch_target: Option<String>,
     #[serde(default)]
     pub claude_watch_seen: Vec<String>,
 }
@@ -39,11 +43,13 @@ impl Default for PersistedState {
             disabled_plugins: HashSet::new(),
             spyrvo_global: false,
             spyrvo_chats: HashSet::new(),
+            spyrvo_target: None,
             defense: DefenseConfig::default(),
             prefixes: None,
             no_prefix: None,
             vps_watch: false,
             claude_watch: false,
+            claude_watch_target: None,
             claude_watch_seen: Vec::new(),
         }
     }
@@ -130,6 +136,17 @@ impl RuntimeState {
         self.update_and_save(|s| s.spyrvo_global = enabled)
     }
 
+    pub fn spyrvo_target(&self) -> Option<String> {
+        self.inner.read().ok().and_then(|g| g.spyrvo_target.clone())
+    }
+
+    pub fn set_spyrvo_target(&self, target: Option<String>) -> BotResult<()> {
+        let normalized = target
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        self.update_and_save(|s| s.spyrvo_target = normalized)
+    }
+
     pub fn defense_config(&self) -> DefenseConfig {
         self.inner
             .read()
@@ -180,6 +197,20 @@ impl RuntimeState {
 
     pub fn set_claude_watch(&self, enabled: bool) -> BotResult<()> {
         self.update_and_save(|s| s.claude_watch = enabled)
+    }
+
+    pub fn claude_watch_target(&self) -> Option<String> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.claude_watch_target.clone())
+    }
+
+    pub fn set_claude_watch_target(&self, target: Option<String>) -> BotResult<()> {
+        let normalized = target
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        self.update_and_save(|s| s.claude_watch_target = normalized)
     }
 
     /// Marks incoming referral codes/URLs as seen (capped to last 150) and returns only unseen indices.
@@ -278,6 +309,28 @@ mod tests {
             .filter_new_claude_referrals(&["https://claude.ai/referral/abc123".to_owned()])
             .unwrap();
         assert!(second.is_empty());
+
+        assert_eq!(reloaded2.spyrvo_target(), None);
+        assert_eq!(reloaded2.claude_watch_target(), None);
+        reloaded2
+            .set_spyrvo_target(Some("120363000000000000@g.us".to_owned()))
+            .unwrap();
+        reloaded2
+            .set_claude_watch_target(Some("6281234567890@s.whatsapp.net".to_owned()))
+            .unwrap();
+        let reloaded3 = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
+        assert_eq!(
+            reloaded3.spyrvo_target().as_deref(),
+            Some("120363000000000000@g.us")
+        );
+        assert_eq!(
+            reloaded3.claude_watch_target().as_deref(),
+            Some("6281234567890@s.whatsapp.net")
+        );
+        reloaded3.set_spyrvo_target(None).unwrap();
+        reloaded3.set_claude_watch_target(Some("   ".to_owned())).unwrap();
+        assert_eq!(reloaded3.spyrvo_target(), None);
+        assert_eq!(reloaded3.claude_watch_target(), None);
         let _ = fs::remove_file(&path);
     }
 }

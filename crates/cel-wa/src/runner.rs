@@ -434,18 +434,22 @@ fn spawn_claude_watcher(
                     h.post_url
                 ));
             }
-            let text = format!("⚡ *CLAUDE REFERRAL UPDATE*\n{}", blocks.join("\n>\n"));
+            let text = format!("*CLAUDE REFERRAL UPDATE*\n{}", blocks.join("\n>\n"));
 
-            if !ban.may_send(CLAUDE_WATCH_TARGET_JID, Instant::now()) {
+            let target_str = state
+                .claude_watch_target()
+                .unwrap_or_else(|| CLAUDE_WATCH_TARGET_JID.to_owned());
+
+            if !ban.may_send(&target_str, Instant::now()) {
                 continue;
             }
-            if let Ok(jid) = CLAUDE_WATCH_TARGET_JID.parse::<Jid>() {
-                throttle.wait(CLAUDE_WATCH_TARGET_JID).await;
+            if let Ok(jid) = target_str.parse::<Jid>() {
+                throttle.wait(&target_str).await;
                 if let Err(err) = client
                     .send(whatsapp_rust::SendRequest::new(&jid, wa::Message::text(&text)))
                     .await
                 {
-                    tracing::warn!(error = %err, "gagal kirim notif claude_watch ke grup");
+                    tracing::warn!(target = %redact_log(&target_str), error = %err, "gagal kirim notif claude_watch");
                 }
             }
         }

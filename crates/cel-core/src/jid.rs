@@ -1,5 +1,7 @@
 //! JID and LID classification helpers for WhatsApp multi-device identities.
 
+use crate::normalize_phone_digits;
+
 const VALID_COUNTRY_CODES: &[&str] = &[
     "1", "7", "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45",
     "46", "47", "48", "49", "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63",
@@ -46,6 +48,71 @@ pub fn is_lid_like_jid(jid: &str) -> bool {
     is_lid_converted(jid) && number.len() >= 10 && number.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Parses a user-supplied delivery target into a normalized WhatsApp JID (`@g.us`, `@s.whatsapp.net`, or `@lid`).
+pub fn parse_target_jid(raw: &str, current_chat_jid: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Target tidak boleh kosong.");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "here" | "sini" | "disini" | "this") {
+        if current_chat_jid.is_empty() || current_chat_jid == "status@broadcast" {
+            return Err("Chat saat ini tidak valid sebagai target kirim.");
+        }
+        return Ok(current_chat_jid.to_owned());
+    }
+    if let Some((user, server)) = trimmed.split_once('@') {
+        if trimmed.chars().any(char::is_whitespace) || server.contains('@') {
+            return Err("Format JID tidak valid.");
+        }
+        return match server.to_ascii_lowercase().as_str() {
+            "g.us" => {
+                if !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                    Ok(format!("{user}@g.us"))
+                } else {
+                    Err("Format JID grup (@g.us) tidak valid.")
+                }
+            }
+            "s.whatsapp.net" => {
+                let digits = normalize_phone_digits(user);
+                if digits.len() >= 7 {
+                    Ok(format!("{digits}@s.whatsapp.net"))
+                } else {
+                    Err("Format JID nomor (@s.whatsapp.net) tidak valid.")
+                }
+            }
+            "lid" => {
+                let lid_user = user.split(':').next().unwrap_or("");
+                if !lid_user.is_empty() && lid_user.bytes().all(|b| b.is_ascii_digit()) {
+                    Ok(format!("{lid_user}@lid"))
+                } else {
+                    Err("Format JID @lid tidak valid.")
+                }
+            }
+            _ => Err("Domain JID harus @g.us, @s.whatsapp.net, atau @lid."),
+        };
+    }
+
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')' | '.'))
+    {
+        return Err(
+            "Format target tidak valid. Gunakan JID (@g.us / @s.whatsapp.net / @lid), nomor WA, atau 'here'.",
+        );
+    }
+    let raw_digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    if !trimmed.contains('+') && raw_digits.starts_with("120363") && (15..=25).contains(&raw_digits.len()) {
+        return Ok(format!("{raw_digits}@g.us"));
+    }
+    let digits = normalize_phone_digits(trimmed);
+    if (8..=15).contains(&digits.len()) {
+        Ok(format!("{digits}@s.whatsapp.net"))
+    } else {
+        Err("Nomor atau ID grup tidak valid.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,5 +122,50 @@ mod tests {
         assert!(!is_lid_like_jid("6281234567890@s.whatsapp.net"));
         assert!(is_lid_like_jid("123456789012345@lid"));
         assert!(is_lid_like_jid("1234567890123456@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn parses_custom_target_jids() {
+        assert_eq!(
+            parse_target_jid("here", "120363414081933691@g.us"),
+            Ok("120363414081933691@g.us".to_owned())
+        );
+        assert_eq!(
+            parse_target_jid("sini", "6281234567890@s.whatsapp.net"),
+            Ok("6281234567890@s.whatsapp.net".to_owned())
+        );
+        assert!(parse_target_jid("here", "status@broadcast").is_err());
+        assert_eq!(
+            parse_target_jid("120363414081933691@g.us", ""),
+            Ok("120363414081933691@g.us".to_owned())
+        );
+        assert_eq!(
+            parse_target_jid("120363414081933691", ""),
+            Ok("120363414081933691@g.us".to_owned())
+        );
+        assert_eq!(
+            parse_target_jid("62812-3456-7890-1612345678@g.us", ""),
+            Ok("62812-3456-7890-1612345678@g.us".to_owned())
+        );
+        assert_eq!(
+            parse_target_jid("081234567890", ""),
+            Ok("6281234567890@s.whatsapp.net".to_owned())
+        );
+        assert_eq!(
+            parse_target_jid("+62 812-3456-7890", ""),
+            Ok("6281234567890@s.whatsapp.net".to_owned())
+        );
+        assert_eq!(
+            parse_target_jid("6281234567890@s.whatsapp.net", ""),
+            Ok("6281234567890@s.whatsapp.net".to_owned())
+        );
+        assert_eq!(
+            parse_target_jid("123456789012345:1@lid", ""),
+            Ok("123456789012345@lid".to_owned())
+        );
+        assert!(parse_target_jid("status@broadcast", "").is_err());
+        assert!(parse_target_jid("abc", "").is_err());
+        assert!(parse_target_jid("12345", "").is_err());
+        assert!(parse_target_jid("foo@bar.com", "").is_err());
     }
 }

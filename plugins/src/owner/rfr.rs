@@ -1,4 +1,4 @@
-use cel_core::messages;
+use cel_core::{messages, parse_target_jid};
 use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 
 #[cel_plugin(
@@ -6,7 +6,7 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
     aliases = ["rfr"],
     category = "owner",
     description = "Auto-pantau link referral Claude terbaru dari Threads & X tiap 1 menit",
-    usage = "<on|off>",
+    usage = "<on|off|target [jid|nomor|here|reset]>",
     owner_only = true
 )]
 fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
@@ -36,12 +36,49 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
             let _ = ctx.react("✅");
             ctx.reply(messages::ok("*Claude Referral Watcher* dinonaktifkan."))
         }
+        Some("target" | "tujuan" | "set" | "to") => {
+            let raw = ctx.args.get(1..).unwrap_or_default().join(" ");
+            let raw = raw.trim();
+            if raw.is_empty() {
+                return ctx.reply(messages::section(
+                    "TARGET RFR WATCHER",
+                    &[
+                        format!("> • *Target aktif:* _{target}_"),
+                        format!(
+                            "> • *Ubah:* _{}{} target <jid|nomor|here|reset>_",
+                            ctx.prefix, ctx.command
+                        ),
+                    ],
+                ));
+            }
+            if matches!(raw.to_ascii_lowercase().as_str(), "reset" | "default") {
+                ctx.actions.set_claude_watch_target(None)?;
+                let next = ctx.actions.claude_watch_target();
+                let _ = ctx.react("✅");
+                return ctx.reply(messages::ok(&format!(
+                    "Target *RFR Watcher* direset ke default.\n> • Target: _{next}_"
+                )));
+            }
+            let jid = match parse_target_jid(raw, &ctx.msg.caller.chat_jid) {
+                Ok(j) => j,
+                Err(reason) => return ctx.reply(messages::warn(reason)),
+            };
+            ctx.actions.set_claude_watch_target(Some(jid))?;
+            let next = ctx.actions.claude_watch_target();
+            let _ = ctx.react("✅");
+            ctx.reply(messages::ok(&format!(
+                "Target *RFR Watcher* diperbarui.\n> • Target: _{next}_"
+            )))
+        }
         _ => ctx.reply(messages::format_usage(
             &ctx.prefix,
-            &format!("{} <on|off>", ctx.command),
+            &format!("{} <on|off|target [jid|nomor|here|reset]>", ctx.command),
             &[
                 &format!("{} on", ctx.command),
                 &format!("{} off", ctx.command),
+                &format!("{} target here", ctx.command),
+                &format!("{} target 120363...@g.us", ctx.command),
+                &format!("{} target reset", ctx.command),
             ],
             &[
                 &format!(
