@@ -2,15 +2,45 @@
 
 use super::http::{MAX_MEDIA_BYTES, get_bytes, post_json};
 use super::media::{
-    MediaItem, ResolvedDownload, ensure_mp4_faststart, extract_mp3_from_bytes, find_binary,
-    mux_video_audio_mp4,
+    MediaItem, ResolvedDownload, deliver_download, ensure_mp4_faststart, extract_mp3_from_bytes,
+    find_binary, mux_video_audio_mp4,
 };
 use super::omdown;
-use cel_plugin_api::{BotError, BotResult, YoutubeFormat};
+use crate::ban::BanState;
+use crate::throttle::SendThrottle;
+use cel_core::messages;
+use cel_plugin_api::{BotError, BotMode, BotResult, IncomingMessage, YoutubeFormat};
+use cel_store::RuntimeState;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use whatsapp_rust::bot::MessageContext;
+use whatsapp_rust::prelude::MessageBuilderExt;
+use whatsapp_rust::waproto::whatsapp as wa;
+
+const SEARCH_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_SEARCH_SESSIONS: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtSearchItem {
+    pub video_id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration: String,
+}
+
+struct YtSearchSession {
+    chat_jid: String,
+    items: Vec<YtSearchItem>,
+    default_format: YoutubeFormat,
+    created_at: Instant,
+}
+
+static YT_SEARCH_SESSIONS: LazyLock<Mutex<HashMap<String, YtSearchSession>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static YTDLP_BIN: OnceLock<Option<String>> = OnceLock::new();
 static YTDLP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -50,7 +80,7 @@ pub fn extract_video_id(input: &str) -> Option<String> {
     None
 }
 
-fn innertube_search_first_id(query: &str) -> BotResult<String> {
+fn innertube_search_json(query: &str) -> BotResult<Value> {
     let payload = serde_json::json!({
         "context": {
             "client": {
@@ -70,9 +100,307 @@ fn innertube_search_first_id(query: &str) -> BotResult<String> {
     if resp.status >= 400 {
         return Err(BotError::Download(format!("YouTube search HTTP {}", resp.status)));
     }
-    let root: Value = serde_json::from_str(&resp.body)?;
+    Ok(serde_json::from_str(&resp.body)?)
+}
+
+fn innertube_search_first_id(query: &str) -> BotResult<String> {
+    let root = innertube_search_json(query)?;
     find_first_video_id(&root)
         .ok_or_else(|| BotError::Download(format!("lagu/video '{query}' tidak ditemukan di YouTube")))
+}
+
+fn extract_yt_text(node: &Value) -> String {
+    if let Some(simple) = node["simpleText"].as_str() {
+        return simple.trim().to_owned();
+    }
+    if let Some(runs) = node["runs"].as_array() {
+        return runs
+            .iter()
+            .filter_map(|r| r["text"].as_str())
+            .collect::<String>()
+            .trim()
+            .to_owned();
+    }
+    String::new()
+}
+
+fn collect_video_renderers(
+    val: &Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<YtSearchItem>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer")
+                && let Some(id) = vr["videoId"].as_str()
+                && id.len() == 11
+                && !seen.contains(id)
+            {
+                let title = extract_yt_text(&vr["title"]);
+                if !title.is_empty() {
+                    let channel = ["ownerText", "longBylineText", "shortBylineText"]
+                        .into_iter()
+                        .map(|k| extract_yt_text(&vr[k]))
+                        .find(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    let duration = {
+                        let d = extract_yt_text(&vr["lengthText"]);
+                        if d.is_empty() { "LIVE".to_owned() } else { d }
+                    };
+                    seen.insert(id.to_owned());
+                    out.push(YtSearchItem {
+                        video_id: id.to_owned(),
+                        title,
+                        channel,
+                        duration,
+                    });
+                    if out.len() >= limit {
+                        return;
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_video_renderers(v, seen, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_video_renderers(v, seen, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn search_top(query: &str, limit: usize) -> BotResult<Vec<YtSearchItem>> {
+    let root = innertube_search_json(query)?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    collect_video_renderers(&root, &mut seen, &mut out, limit.max(1));
+    if out.is_empty() {
+        return Err(BotError::Download(format!(
+            "video '{query}' tidak ditemukan di YouTube"
+        )));
+    }
+    Ok(out)
+}
+
+pub fn format_search_list(query: &str, items: &[YtSearchItem], elapsed_secs: f64) -> String {
+    let mut lines = vec![
+        "*YOUTUBE SEARCH*".to_owned(),
+        format!("> _Query: \"{query}\"_"),
+        format!("> Speed: {elapsed_secs:.2}s | Ditemukan: {}", items.len()),
+        String::new(),
+    ];
+    for (i, item) in items.iter().enumerate() {
+        let title = if item.title.chars().count() > 64 {
+            let cut: String = item.title.chars().take(63).collect();
+            format!("{cut}…")
+        } else {
+            item.title.clone()
+        };
+        let artist = if item.channel.is_empty() {
+            "-"
+        } else {
+            item.channel.as_str()
+        };
+        lines.push(format!("*{}. {} - {}*", i + 1, title, item.duration));
+        lines.push(format!("> 👤 *Artist:* {artist}"));
+    }
+    lines.push(String::new());
+    lines.push("*cth :*".to_owned());
+    lines.push("> _Balas *[nomor] -mp3* | *-mp4* untuk download_".to_owned());
+    lines.join("\n")
+}
+
+pub fn save_search_session(
+    message_id: String,
+    chat_jid: String,
+    items: Vec<YtSearchItem>,
+    default_format: YoutubeFormat,
+) {
+    if message_id.is_empty() || items.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = YT_SEARCH_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, s| now.saturating_duration_since(s.created_at) < SEARCH_SESSION_TTL);
+    if map.len() >= MAX_SEARCH_SESSIONS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, s)| s.created_at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(
+        message_id,
+        YtSearchSession {
+            chat_jid,
+            items,
+            default_format,
+            created_at: now,
+        },
+    );
+}
+
+fn lookup_search_session(
+    stanza_id: &str,
+    chat_jid: &str,
+    idx: usize,
+) -> Option<(String, YoutubeFormat)> {
+    let now = Instant::now();
+    let mut map = YT_SEARCH_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, s| now.saturating_duration_since(s.created_at) < SEARCH_SESSION_TTL);
+    let session = map.get(stanza_id)?;
+    if session.chat_jid != chat_jid {
+        return None;
+    }
+    let item = session.items.get(idx)?;
+    Some((
+        format!("https://www.youtube.com/watch?v={}", item.video_id),
+        session.default_format,
+    ))
+}
+
+/// Parses replies like `1`, `1 -mp4`, `2 -mp3`, `3 mp3` (1-based index, max 2 tokens).
+pub fn parse_selection(
+    body: &str,
+    max_items: usize,
+    default_format: YoutubeFormat,
+) -> Option<(usize, YoutubeFormat)> {
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 2 {
+        return None;
+    }
+    let num_str = tokens[0].trim_end_matches('.');
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let one_based: usize = num_str.parse().ok()?;
+    if one_based == 0 || one_based > max_items {
+        return None;
+    }
+    let format = match tokens.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+        None => default_format,
+        Some("-mp4" | "--mp4" | "mp4" | "-video" | "--video" | "video") => YoutubeFormat::Mp4,
+        Some("-mp3" | "--mp3" | "mp3" | "-audio" | "--audio" | "audio") => YoutubeFormat::Mp3,
+        Some(_) => return None,
+    };
+    Some((one_based - 1, format))
+}
+
+fn reply_allowed(incoming: &IncomingMessage, state: &RuntimeState) -> bool {
+    if state.is_plugin_disabled("dl") {
+        return false;
+    }
+    match state.mode() {
+        BotMode::Public => true,
+        BotMode::SelfOnly => incoming.caller.is_owner,
+        BotMode::GroupOnly => incoming.caller.is_group || incoming.caller.is_owner,
+        BotMode::PrivateOnly => !incoming.caller.is_group || incoming.caller.is_owner,
+    }
+}
+
+/// Intercepts a reply to a `dl <query>` search list message (`1 -mp4`, `2 -mp3`, or `1`).
+pub async fn try_consume_search_reply(
+    ctx: &MessageContext,
+    incoming: &IncomingMessage,
+    state: &RuntimeState,
+    ban: &BanState,
+    throttle: &SendThrottle,
+) -> bool {
+    let Some(quoted) = incoming.quoted.as_ref() else {
+        return false;
+    };
+    if quoted.id.is_empty() {
+        return false;
+    }
+    let chat = ctx.info.source.chat.to_string();
+
+    let (count, default_fmt) = {
+        let now = Instant::now();
+        let mut map = YT_SEARCH_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, s| now.saturating_duration_since(s.created_at) < SEARCH_SESSION_TTL);
+        let Some(sess) = map.get(&quoted.id) else {
+            return false;
+        };
+        if sess.chat_jid != chat {
+            return false;
+        }
+        (sess.items.len(), sess.default_format)
+    };
+
+    let Some((idx, format)) = parse_selection(&incoming.body, count, default_fmt) else {
+        return false;
+    };
+    if !reply_allowed(incoming, state) {
+        return false;
+    }
+    let Some((watch_url, _)) = lookup_search_session(&quoted.id, &chat, idx) else {
+        return false;
+    };
+
+    if ban.may_send(&chat, Instant::now()) {
+        throttle.wait(&chat).await;
+        let _ = ctx.react("⏳").await;
+    }
+
+    let resolved = tokio::task::spawn_blocking(move || resolve(&watch_url, format)).await;
+    match resolved {
+        Ok(Ok(dl)) => {
+            match deliver_download(ctx, throttle, ban, dl).await {
+                Ok(()) => {
+                    let _ = ctx.react("✅").await;
+                }
+                Err(err) => {
+                    let _ = ctx.react("❌").await;
+                    let text = messages::error(&format!("Gagal mengirim media: {err}"));
+                    let payload = wa::Message::text_with_context(&text, ctx.build_quote_context());
+                    let _ = ctx
+                        .client
+                        .send(whatsapp_rust::SendRequest::new(&ctx.info.source.chat, payload))
+                        .await;
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            let _ = ctx.react("❌").await;
+            let text = messages::error(&format!("Gagal mengunduh media: {err}"));
+            let payload = wa::Message::text_with_context(&text, ctx.build_quote_context());
+            let _ = ctx
+                .client
+                .send(whatsapp_rust::SendRequest::new(&ctx.info.source.chat, payload))
+                .await;
+        }
+        Err(err) => {
+            let _ = ctx.react("❌").await;
+            let text = messages::error(&format!("Worker downloader gagal: {err}"));
+            let payload = wa::Message::text_with_context(&text, ctx.build_quote_context());
+            let _ = ctx
+                .client
+                .send(whatsapp_rust::SendRequest::new(&ctx.info.source.chat, payload))
+                .await;
+        }
+    }
+    true
 }
 
 fn find_first_video_id(val: &Value) -> Option<String> {
@@ -433,7 +761,7 @@ fn resolve_via_omdown(watch_url: &str, format: YoutubeFormat) -> BotResult<Resol
 
 #[cfg(test)]
 mod tests {
-    use super::extract_video_id;
+    use super::*;
 
     #[test]
     fn parses_youtube_video_ids() {
@@ -450,5 +778,87 @@ mod tests {
             Some("dQw4w9WgXcQ".to_owned())
         );
         assert_eq!(extract_video_id("night dancer imase"), None);
+    }
+
+    #[test]
+    fn extracts_top_video_renderers_and_dedups() {
+        let json: Value = serde_json::json!({
+            "contents": [
+                {
+                    "videoRenderer": {
+                        "videoId": "abcdefghijk",
+                        "title": { "runs": [{ "text": "Vivarium" }] },
+                        "ownerText": { "runs": [{ "text": "Channel A" }] },
+                        "lengthText": { "simpleText": "03:45" }
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "abcdefghijk",
+                        "title": { "simpleText": "Duplicate" }
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "12345678901",
+                        "title": { "simpleText": "Vivarium Cover" },
+                        "shortBylineText": { "runs": [{ "text": "Channel B" }] }
+                    }
+                }
+            ]
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        collect_video_renderers(&json, &mut seen, &mut out, 5);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].video_id, "abcdefghijk");
+        assert_eq!(out[0].channel, "Channel A");
+        assert_eq!(out[0].duration, "03:45");
+        assert_eq!(out[1].video_id, "12345678901");
+        assert_eq!(out[1].duration, "LIVE");
+    }
+
+    #[test]
+    fn parses_search_selection_and_sessions() {
+        assert_eq!(
+            parse_selection("1 -mp4", 5, YoutubeFormat::Mp3),
+            Some((0, YoutubeFormat::Mp4))
+        );
+        assert_eq!(
+            parse_selection("2 -mp3", 5, YoutubeFormat::Mp4),
+            Some((1, YoutubeFormat::Mp3))
+        );
+        assert_eq!(
+            parse_selection("3", 5, YoutubeFormat::Mp4),
+            Some((2, YoutubeFormat::Mp4))
+        );
+        assert_eq!(
+            parse_selection("5. mp3", 5, YoutubeFormat::Mp4),
+            Some((4, YoutubeFormat::Mp3))
+        );
+        assert_eq!(parse_selection("6 -mp4", 5, YoutubeFormat::Mp4), None);
+        assert_eq!(parse_selection("0 -mp4", 5, YoutubeFormat::Mp4), None);
+        assert_eq!(parse_selection("1 orang datang", 5, YoutubeFormat::Mp4), None);
+        assert_eq!(parse_selection("mantap", 5, YoutubeFormat::Mp4), None);
+
+        save_search_session(
+            "YT-TEST-MSG-1".to_owned(),
+            "123@g.us".to_owned(),
+            vec![YtSearchItem {
+                video_id: "abcdefghijk".to_owned(),
+                title: "Vivarium".to_owned(),
+                channel: "Ado".to_owned(),
+                duration: "04:01".to_owned(),
+            }],
+            YoutubeFormat::Mp4,
+        );
+        assert_eq!(
+            lookup_search_session("YT-TEST-MSG-1", "123@g.us", 0),
+            Some((
+                "https://www.youtube.com/watch?v=abcdefghijk".to_owned(),
+                YoutubeFormat::Mp4
+            ))
+        );
+        assert_eq!(lookup_search_session("YT-TEST-MSG-1", "other@g.us", 0), None);
     }
 }

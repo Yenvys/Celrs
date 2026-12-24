@@ -1,5 +1,6 @@
 use cel_types::{
     BotMode, BotResult, DefenseConfig, DefenseStatus, DownloadTarget, IncomingMessage, PluginMeta,
+    YoutubeFormat,
 };
 use std::sync::Arc;
 
@@ -98,6 +99,11 @@ pub trait BotActions: Send + Sync {
     fn download_and_send(&self, _target: DownloadTarget) -> BotResult<()> {
         Err(cel_types::BotError::Download(
             "downloader tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn yt_search_and_send(&self, _query: &str, _default_format: YoutubeFormat) -> BotResult<()> {
+        Err(cel_types::BotError::Download(
+            "pencarian YouTube tidak tersedia di konteks ini".to_owned(),
         ))
     }
     fn play_audio(&self, _query: &str, _with_info_card: bool) -> BotResult<()> {

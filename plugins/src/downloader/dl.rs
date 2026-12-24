@@ -41,14 +41,44 @@ fn url_matches_any_domain(url: &str, domains: &[&str]) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
-fn detect_yt_format(raw: &str) -> YoutubeFormat {
+fn strip_format_flags(raw: &str) -> (String, YoutubeFormat) {
+    let mut format = YoutubeFormat::Mp4;
+    let mut kept = Vec::new();
     for token in raw.split_whitespace() {
         let lower = token.to_ascii_lowercase();
         if matches!(lower.as_str(), "-mp3" | "--mp3" | "-audio" | "--audio") {
-            return YoutubeFormat::Mp3;
+            format = YoutubeFormat::Mp3;
+        } else if matches!(lower.as_str(), "-mp4" | "--mp4" | "-video" | "--video") {
+            format = YoutubeFormat::Mp4;
+        } else {
+            kept.push(token);
         }
     }
-    YoutubeFormat::Mp4
+    (kept.join(" "), format)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DlAction {
+    Download(DownloadTarget),
+    Search {
+        query: String,
+        format: YoutubeFormat,
+    },
+}
+
+fn detect_action(raw: &str) -> Result<DlAction, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("missing_input");
+    }
+    if extract_first_url(trimmed).is_some() {
+        return detect_target(trimmed).map(DlAction::Download);
+    }
+    let (query, format) = strip_format_flags(trimmed);
+    if query.is_empty() {
+        return Err("missing_input");
+    }
+    Ok(DlAction::Search { query, format })
 }
 
 fn detect_target(raw: &str) -> Result<DownloadTarget, &'static str> {
@@ -82,7 +112,7 @@ fn detect_target(raw: &str) -> Result<DownloadTarget, &'static str> {
     } else if url_matches_any_domain(&url, &["youtube.com", "youtu.be", "music.youtube.com"]) {
         Ok(DownloadTarget::YouTube {
             query_or_url: url,
-            format: detect_yt_format(raw),
+            format: strip_format_flags(raw).1,
         })
     } else {
         Err("unsupported_domain")
@@ -93,25 +123,27 @@ fn detect_target(raw: &str) -> Result<DownloadTarget, &'static str> {
     name = "dl",
     aliases = ["dl", "downloader", "download"],
     category = "downloader",
-    usage = "<url> [-mp3]",
-    description = "Auto downloader IG, TikTok, FB, Threads, X, dan YouTube (default MP4)"
+    usage = "<url|judul youtube> [-mp3|-mp4]",
+    description = "Auto downloader IG, TikTok, FB, Threads, X, dan YouTube (support cari judul + reply index)"
 )]
 fn handle_dl(ctx: &PluginContext) -> BotResult<()> {
     let raw = raw_input(ctx);
-    let target = match detect_target(&raw) {
-        Ok(t) => t,
-        Err("missing_url") => {
+    let action = match detect_action(&raw) {
+        Ok(a) => a,
+        Err("missing_input") => {
             return ctx.reply(messages::format_usage(
                 &ctx.prefix,
-                &format!("{} <url> [-mp3]", ctx.command),
+                &format!("{} <url|judul youtube> [-mp3|-mp4]", ctx.command),
                 &[
+                    &format!("{} vivarium", ctx.command),
+                    &format!("{} vivarium -mp3", ctx.command),
                     &format!("{} https://www.instagram.com/reel/...", ctx.command),
                     &format!("{} https://vt.tiktok.com/...", ctx.command),
-                    &format!("{} https://youtu.be/kJQP7kiw5Fk", ctx.command),
                     &format!("{} https://youtu.be/kJQP7kiw5Fk -mp3", ctx.command),
                 ],
                 &[
                     "Mendukung Instagram, TikTok, Facebook, Threads, X/Twitter, & YouTube (atau reply pesan berisi link).",
+                    "Kalau bukan link, bot mencari 5 hasil teratas YouTube — cukup reply list dengan _1 -mp4_ atau _1 -mp3_.",
                     "Link YouTube otomatis MP4 (tambah _-mp3_ untuk audio MP3); IG/TT >1 foto dikirim sebagai Album + audio MP3.",
                 ],
                 "Auto Media & Video Downloader (Zero-API)",
@@ -125,7 +157,11 @@ fn handle_dl(ctx: &PluginContext) -> BotResult<()> {
     };
 
     let _ = ctx.react("⏳");
-    match ctx.actions.download_and_send(target) {
+    let res = match action {
+        DlAction::Download(target) => ctx.actions.download_and_send(target),
+        DlAction::Search { query, format } => ctx.actions.yt_search_and_send(&query, format),
+    };
+    match res {
         Ok(()) => {
             let _ = ctx.react("✅");
             Ok(())
@@ -195,8 +231,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_spoofed_and_missing_urls() {
+    fn rejects_spoofed_and_missing_urls_and_detects_search() {
         assert_eq!(detect_target("https://evil-tiktok.com/abc"), Err("unsupported_domain"));
-        assert_eq!(detect_target("bukan link"), Err("missing_url"));
+        assert_eq!(detect_action("   "), Err("missing_input"));
+        assert_eq!(detect_action("-mp3"), Err("missing_input"));
+        assert_eq!(
+            detect_action("vivarium"),
+            Ok(DlAction::Search {
+                query: "vivarium".to_owned(),
+                format: YoutubeFormat::Mp4,
+            })
+        );
+        assert_eq!(
+            detect_action("vivarium -mp3"),
+            Ok(DlAction::Search {
+                query: "vivarium".to_owned(),
+                format: YoutubeFormat::Mp3,
+            })
+        );
     }
 }

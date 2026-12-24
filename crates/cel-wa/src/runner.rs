@@ -729,6 +729,13 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                             .mark_as_read(&ctx.info.source.chat, sender, &[ctx.info.id.as_str()])
                             .await;
                     }
+                    if crate::downloader::yt::try_consume_search_reply(
+                        &ctx, &incoming, &state, &ban, &throttle,
+                    )
+                    .await
+                    {
+                        return;
+                    }
                     let actions = Arc::new(WaBotActions::new(
                         ctx,
                         Arc::clone(&cfg),

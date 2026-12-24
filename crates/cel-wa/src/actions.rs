@@ -78,12 +78,12 @@ impl WaBotActions {
         Ok(())
     }
 
-    fn send_message_with_repair(
+    fn send_message_returning_id(
         &self,
         to_jid: &Jid,
         mut payload: wa::Message,
         apply_ephemeral: bool,
-    ) -> BotResult<()> {
+    ) -> BotResult<String> {
         let chat = to_jid.to_string();
         self.ensure_send_allowed(&chat)?;
         if apply_ephemeral && let Some(exp) = self.msg_ctx.message.get_ephemeral_expiration() {
@@ -99,7 +99,7 @@ impl WaBotActions {
                 .send(whatsapp_rust::SendRequest::new(to_jid, payload.clone()))
                 .await;
             match first {
-                Ok(_) => Ok(()),
+                Ok(res) => Ok(res.message_id.to_string()),
                 Err(err) if is_group && err.to_string().contains("code=400") => {
                     let chat_label =
                         crate::roster::resolve_chat_label(&self.msg_ctx.client, to_jid).await;
@@ -109,12 +109,22 @@ impl WaBotActions {
                         .client
                         .send(whatsapp_rust::SendRequest::new(to_jid, payload))
                         .await
-                        .map(|_| ())
+                        .map(|res| res.message_id.to_string())
                         .map_err(|e| BotError::WhatsApp(e.to_string()))
                 }
                 Err(err) => Err(BotError::WhatsApp(err.to_string())),
             }
         })
+    }
+
+    fn send_message_with_repair(
+        &self,
+        to_jid: &Jid,
+        payload: wa::Message,
+        apply_ephemeral: bool,
+    ) -> BotResult<()> {
+        self.send_message_returning_id(to_jid, payload, apply_ephemeral)
+            .map(|_| ())
     }
 }
 
@@ -276,6 +286,32 @@ impl BotActions for WaBotActions {
             &self.ban,
             target,
         ))
+    }
+
+    fn yt_search_and_send(
+        &self,
+        query: &str,
+        default_format: cel_plugin_api::YoutubeFormat,
+    ) -> BotResult<()> {
+        let q = query.to_owned();
+        let started = Instant::now();
+        let items = self.block_on(async move {
+            tokio::task::spawn_blocking(move || downloader::yt::search_top(&q, 5))
+                .await
+                .map_err(|e| BotError::Download(format!("worker pencarian gagal: {e}")))?
+        })?;
+        let text = downloader::yt::format_search_list(query, &items, started.elapsed().as_secs_f64());
+        let quote_ctx = self.msg_ctx.build_quote_context();
+        let payload = wa::Message::text_with_context(&text, quote_ctx);
+        let sent_id =
+            self.send_message_returning_id(&self.msg_ctx.info.source.chat, payload, true)?;
+        downloader::yt::save_search_session(
+            sent_id,
+            self.msg_ctx.info.source.chat.to_string(),
+            items,
+            default_format,
+        );
+        Ok(())
     }
 
     fn play_audio(&self, query: &str, with_info_card: bool) -> BotResult<()> {
