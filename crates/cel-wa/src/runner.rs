@@ -29,6 +29,7 @@ const CACHE_TTL_SECS: u64 = 2 * 3600;
 const WATCHDOG_INTERVAL_SECS: u64 = 300;
 const WATCHDOG_COOLDOWN_SECS: u64 = 1800;
 const CLAUDE_WATCH_INTERVAL_SECS: u64 = 60;
+const CLAUDE_WATCH_MAX_AGE_SECS: i64 = 3600;
 pub const CLAUDE_WATCH_TARGET_JID: &str = "120363414081933691@g.us";
 const TC_RETENTION_SECS: i64 = 7 * 86_400;
 
@@ -276,6 +277,10 @@ fn spawn_vps_watchdog(
     })
 }
 
+fn is_recent_referral(taken_at: i64, now: i64) -> bool {
+    taken_at > 0 && now.saturating_sub(taken_at) < CLAUDE_WATCH_MAX_AGE_SECS
+}
+
 fn format_age_short(taken_at: i64) -> String {
     if taken_at <= 0 {
         return "baru".to_owned();
@@ -370,6 +375,8 @@ fn spawn_claude_watcher(
                         }
                     }
                 }
+                let now = now_secs();
+                combined.retain(|(_, h)| is_recent_referral(h.taken_at, now));
                 combined.sort_by(|a, b| b.1.taken_at.cmp(&a.1.taken_at));
                 let mut dedup_urls = std::collections::HashSet::new();
                 combined.retain(|(_, h)| dedup_urls.insert(h.referral_url.clone()));
@@ -803,5 +810,21 @@ async fn shutdown_signal() -> ShutdownReason {
     {
         let _ = tokio::signal::ctrl_c().await;
         ShutdownReason::CtrlC
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_claude_referrals_under_one_hour() {
+        let now = 1_800_000_000;
+        assert!(is_recent_referral(now, now));
+        assert!(is_recent_referral(now + 5, now));
+        assert!(is_recent_referral(now - 3599, now));
+        assert!(!is_recent_referral(now - 3600, now));
+        assert!(!is_recent_referral(now - 7200, now));
+        assert!(!is_recent_referral(0, now));
     }
 }
