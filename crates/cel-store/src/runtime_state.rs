@@ -213,16 +213,33 @@ impl RuntimeState {
         self.update_and_save(|s| s.claude_watch_target = normalized)
     }
 
-    /// Marks incoming referral codes/URLs as seen (capped to last 150) and returns only unseen indices.
-    pub fn filter_new_claude_referrals(&self, urls: &[String]) -> BotResult<Vec<usize>> {
-        let mut new_indices = Vec::new();
+    pub fn claude_watch_seen_count(&self) -> usize {
+        self.inner
+            .read()
+            .map(|g| g.claude_watch_seen.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns indices of referral URLs that are not yet recorded as seen (without mutating state).
+    pub fn unseen_claude_referral_indices(&self, urls: &[String]) -> Vec<usize> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        urls.iter()
+            .enumerate()
+            .filter(|(_, url)| !guard.claude_watch_seen.iter().any(|seen| seen == *url))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// Marks delivered referral URLs as seen (capped to last 150) and persists atomically.
+    pub fn mark_claude_referrals_seen(&self, urls: &[String]) -> BotResult<()> {
         let mut changed = false;
         let snapshot = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            for (idx, url) in urls.iter().enumerate() {
+            for url in urls {
                 if !guard.claude_watch_seen.iter().any(|seen| seen == url) {
                     guard.claude_watch_seen.push(url.clone());
-                    new_indices.push(idx);
                     changed = true;
                 }
             }
@@ -235,7 +252,7 @@ impl RuntimeState {
         if let Some(snap) = snapshot {
             save_atomic(&self.path, &snap)?;
         }
-        Ok(new_indices)
+        Ok(())
     }
 
     pub fn is_plugin_disabled(&self, name: &str) -> bool {
@@ -298,17 +315,14 @@ mod tests {
             reloaded2.effective_prefixes(&[".".to_owned()], false),
             (Vec::<String>::new(), true)
         );
-        let first = reloaded2
-            .filter_new_claude_referrals(&[
-                "https://claude.ai/referral/abc123".to_owned(),
-                "https://claude.ai/referral/xyz999".to_owned(),
-            ])
-            .unwrap();
-        assert_eq!(first, vec![0, 1]);
-        let second = reloaded2
-            .filter_new_claude_referrals(&["https://claude.ai/referral/abc123".to_owned()])
-            .unwrap();
-        assert!(second.is_empty());
+        let ref_urls = vec![
+            "https://claude.ai/referral/abc123".to_owned(),
+            "https://claude.ai/referral/xyz999".to_owned(),
+        ];
+        assert_eq!(reloaded2.unseen_claude_referral_indices(&ref_urls), vec![0, 1]);
+        reloaded2.mark_claude_referrals_seen(&ref_urls[..1]).unwrap();
+        assert_eq!(reloaded2.unseen_claude_referral_indices(&ref_urls), vec![1]);
+        assert_eq!(reloaded2.claude_watch_seen_count(), 1);
 
         assert_eq!(reloaded2.spyrvo_target(), None);
         assert_eq!(reloaded2.claude_watch_target(), None);

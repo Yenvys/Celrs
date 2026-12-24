@@ -277,11 +277,11 @@ fn spawn_vps_watchdog(
     })
 }
 
-fn is_recent_referral(taken_at: i64, now: i64) -> bool {
+pub(crate) fn is_recent_referral(taken_at: i64, now: i64) -> bool {
     taken_at > 0 && now.saturating_sub(taken_at) < CLAUDE_WATCH_MAX_AGE_SECS
 }
 
-fn format_age_short(taken_at: i64) -> String {
+pub(crate) fn format_age_short(taken_at: i64) -> String {
     if taken_at <= 0 {
         return "baru".to_owned();
     }
@@ -418,20 +418,16 @@ fn spawn_claude_watcher(
             }
 
             let urls: Vec<String> = hits.iter().map(|(_, h)| h.referral_url.clone()).collect();
-            let new_idxs = match state.filter_new_claude_referrals(&urls) {
-                Ok(idxs) => idxs,
-                Err(err) => {
-                    tracing::warn!(error = %err, "gagal menyimpan state claude_watch");
-                    continue;
-                }
-            };
+            let new_idxs = state.unseen_claude_referral_indices(&urls);
             if new_idxs.is_empty() {
                 continue;
             }
 
             let mut blocks = Vec::new();
+            let mut sent_urls = Vec::new();
             for idx in new_idxs.into_iter().take(3) {
                 let (source, h) = &hits[idx];
+                sent_urls.push(h.referral_url.clone());
                 blocks.push(format!(
                     "> • *Link:* {}\n> • *Sumber:* {} · @{} ({})\n> • *Post:* {}",
                     h.referral_url,
@@ -448,14 +444,29 @@ fn spawn_claude_watcher(
                 .unwrap_or_else(|| CLAUDE_WATCH_TARGET_JID.to_owned());
 
             if !ban.may_send(&target_str, Instant::now()) {
+                tracing::warn!(target = %redact_log(&target_str), "claude_watch kirim ditahan guard ban/timelock");
                 continue;
             }
-            if let Ok(jid) = target_str.parse::<Jid>() {
-                throttle.wait(&target_str).await;
-                if let Err(err) = client
-                    .send(whatsapp_rust::SendRequest::new(&jid, wa::Message::text(&text)))
-                    .await
-                {
+            let Ok(jid) = target_str.parse::<Jid>() else {
+                tracing::warn!(target = %redact_log(&target_str), "claude_watch JID target tidak valid");
+                continue;
+            };
+            throttle.wait(&target_str).await;
+            match client
+                .send(whatsapp_rust::SendRequest::new(&jid, wa::Message::text(&text)))
+                .await
+            {
+                Ok(_) => {
+                    tracing::info!(
+                        target = %redact_log(&target_str),
+                        count = sent_urls.len(),
+                        "claude_watch berhasil kirim notif referral"
+                    );
+                    if let Err(err) = state.mark_claude_referrals_seen(&sent_urls) {
+                        tracing::warn!(error = %err, "gagal menyimpan state claude_watch");
+                    }
+                }
+                Err(err) => {
                     tracing::warn!(target = %redact_log(&target_str), error = %err, "gagal kirim notif claude_watch");
                 }
             }

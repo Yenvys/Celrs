@@ -485,6 +485,45 @@ impl BotActions for WaBotActions {
         crate::x_watch::status_label()
     }
 
+    fn claude_watch_check(&self) -> String {
+        let now = cel_core::unix_now_secs();
+        let format_hits = |res: BotResult<Vec<crate::threads_watch::ClaudeReferralHit>>| match res {
+            Ok(items) => {
+                let total = items.len();
+                let fresh = items
+                    .iter()
+                    .filter(|h| crate::runner::is_recent_referral(h.taken_at, now))
+                    .count();
+                let latest = items
+                    .first()
+                    .map(|h| crate::runner::format_age_short(h.taken_at))
+                    .unwrap_or_else(|| "-".to_owned());
+                format!("OK · {total} hit ({fresh} < 1 jam, terbaru: {latest})")
+            }
+            Err(err) => format!("GAGAL · {err}"),
+        };
+
+        let threads_line = format_hits(crate::threads_watch::fetch_recent_referrals());
+        let x_line = if crate::x_watch::is_configured() {
+            format_hits(crate::x_watch::fetch_recent_referrals(&self.cfg.data_dir))
+        } else {
+            crate::x_watch::status_label().to_owned()
+        };
+        let target = self.claude_watch_target();
+        let seen = self.state.claude_watch_seen_count();
+        let enabled = if self.state.claude_watch() {
+            "AKTIF"
+        } else {
+            "NONAKTIF"
+        };
+        format!(
+            "> • *Status:* _{enabled}_ · *Seen:* {seen}\n\
+             > • *Target:* _{target}_\n\
+             > • *Threads:* {threads_line}\n\
+             > • *X:* {x_line}"
+        )
+    }
+
     fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
         tokio::task::spawn_blocking(work);
     }

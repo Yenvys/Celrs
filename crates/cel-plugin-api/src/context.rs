@@ -182,6 +182,9 @@ pub trait BotActions: Send + Sync {
     fn claude_watch_x_status(&self) -> &'static str {
         "OFF"
     }
+    fn claude_watch_check(&self) -> String {
+        "Diagnostik RFR tidak tersedia di konteks ini.".to_owned()
+    }
     fn spawn_background(&self, work: Box<dyn FnOnce() + Send>) {
         std::thread::spawn(work);
     }

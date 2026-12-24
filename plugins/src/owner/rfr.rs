@@ -6,7 +6,7 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
     aliases = ["rfr"],
     category = "owner",
     description = "Auto-pantau link referral Claude terbaru dari Threads & X tiap 1 menit",
-    usage = "<on|off|target [jid|nomor|here|reset]>",
+    usage = "<on|off|check|target [jid|nomor|here|reset]>",
     owner_only = true
 )]
 fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
@@ -35,6 +35,12 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
             ctx.actions.set_claude_watch(false)?;
             let _ = ctx.react("✅");
             ctx.reply(messages::ok("*Claude Referral Watcher* dinonaktifkan."))
+        }
+        Some("check" | "cek" | "test" | "status") => {
+            let _ = ctx.react("⏳");
+            let report = ctx.actions.claude_watch_check();
+            let _ = ctx.react("✅");
+            ctx.reply(messages::section("CEK RFR WATCHER", &[report]))
         }
         Some("target" | "tujuan" | "set" | "to") => {
             let raw = ctx.args.get(1..).unwrap_or_default().join(" ");
@@ -72,10 +78,11 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
         }
         _ => ctx.reply(messages::format_usage(
             &ctx.prefix,
-            &format!("{} <on|off|target [jid|nomor|here|reset]>", ctx.command),
+            &format!("{} <on|off|check|target [jid|nomor|here|reset]>", ctx.command),
             &[
                 &format!("{} on", ctx.command),
                 &format!("{} off", ctx.command),
+                &format!("{} check", ctx.command),
                 &format!("{} target here", ctx.command),
                 &format!("{} target 120363...@g.us", ctx.command),
                 &format!("{} target reset", ctx.command),

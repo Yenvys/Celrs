@@ -123,7 +123,16 @@ pub fn parse_threads_search_json(raw_json: &str) -> BotResult<Vec<ClaudeReferral
         BotError::Download(format!("respons GraphQL Threads bukan JSON valid: {e}"))
     })?;
     let Some(edges) = root["data"]["searchResults"]["edges"].as_array() else {
-        return Ok(Vec::new());
+        if let Some(errs) = root.get("errors") {
+            let short: String = errs.to_string().chars().take(180).collect();
+            return Err(BotError::Download(format!(
+                "GraphQL Threads mengembalikan error: {short}"
+            )));
+        }
+        let short: String = raw_json.chars().take(180).collect();
+        return Err(BotError::Download(format!(
+            "GraphQL Threads tanpa data.searchResults.edges: {short}"
+        )));
     };
 
     let mut hits: Vec<ClaudeReferralHit> = Vec::new();
@@ -170,7 +179,9 @@ pub fn extract_claude_referrals(raw: &str) -> Vec<String> {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .collect();
-        if slug.len() >= 4 {
+        let after = &normalized[slug_start + slug.len()..];
+        let truncated = after.starts_with('…') || after.starts_with("...");
+        if slug.len() >= 6 && !truncated {
             let url = format!("https://claude.ai/referral/{slug}");
             if !out.contains(&url) {
                 out.push(url);
@@ -178,6 +189,8 @@ pub fn extract_claude_referrals(raw: &str) -> Vec<String> {
         }
         from = slug_start;
     }
+    let copy = out.clone();
+    out.retain(|u| !copy.iter().any(|other| other.len() > u.len() && other.starts_with(u)));
     out
 }
 
@@ -242,5 +255,18 @@ mod tests {
             hits[0].post_url,
             "https://www.threads.com/@inkbotdesign/post/DhSeHA0kZ5N"
         );
+    }
+
+    #[test]
+    fn drops_truncated_preview_slugs_and_surfaces_graphql_errors() {
+        let text = r#"href="https://claude.ai/referral/IgHYEZIO8A" <span>claude.ai/referral/IgHYE…</span> <span>claude.ai/referral/IgHYE</span>"#;
+        assert_eq!(
+            extract_claude_referrals(text),
+            vec!["https://claude.ai/referral/IgHYEZIO8A"]
+        );
+
+        let err_json = r#"{"errors":[{"message":"Rate limit exceeded"}]}"#;
+        let err = parse_threads_search_json(err_json).unwrap_err();
+        assert!(err.to_string().contains("Rate limit exceeded"));
     }
 }
