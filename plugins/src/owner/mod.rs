@@ -7,6 +7,7 @@ pub mod defender;
 pub mod eval;
 pub mod exec;
 pub mod fm;
+pub mod git;
 pub mod mode;
 pub mod prefix;
 pub mod restart;
