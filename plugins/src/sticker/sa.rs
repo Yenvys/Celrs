@@ -16,10 +16,11 @@ fn handle_sa(ctx: &PluginContext) -> BotResult<()> {
     if !is_cancel && !has_media {
         return ctx.reply(messages::format_usage(
             &ctx.prefix,
-            &format!("{} [pack|author|batal]", ctx.command),
+            &format!("{} [-crop] [rentang] [pack|author|batal]", ctx.command),
             &[
                 &format!("{} (reply/kirim video -> stiker + suara langsung)", ctx.command),
-                &format!("{} (reply/kirim foto -> mulai sesi 60 detik)", ctx.command),
+                &format!("{} -crop 0:05-0:15 (crop 1:1 + potong klip)", ctx.command),
+                &format!("{} -crop (reply/kirim foto -> sesi 60 detik)", ctx.command),
                 &format!("{} Pack|Author (reply stiker -> rename watermark)", ctx.command),
                 &format!("{} batal (batalkan sesi foto aktif)", ctx.command),
             ],

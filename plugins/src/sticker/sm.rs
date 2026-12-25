@@ -13,11 +13,12 @@ fn handle_sm(ctx: &PluginContext) -> BotResult<()> {
     if !has_media || ctx.query.trim().is_empty() {
         return ctx.reply(messages::format_usage(
             &ctx.prefix,
-            &format!("{} <teks atas | teks bawah>", ctx.command),
+            &format!("{} [-crop] <teks atas | teks bawah>", ctx.command),
             &[
                 &format!("{} Kapan gajian | Besok (reply/kirim foto)", ctx.command),
+                &format!("{} -crop Kapan gajian | Besok (crop 1:1 + meme)", ctx.command),
                 &format!("{} Mantap jiwa (teks bawah saja)", ctx.command),
-                &format!("{} Pack|Author (reply stiker -> rename watermark)", ctx.command),
+                &format!("{} -crop Pack|Author (reply stiker -> crop 1:1 + rename)", ctx.command),
             ],
             &[
                 "Pada foto: _|_ memisahkan teks atas dan bawah (tanpa _|_ diletakkan di bawah).",

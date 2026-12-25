@@ -1,4 +1,4 @@
-//! Embedded zero-API internationalization (`id` / `en`) with safe fallback.
+//! Embedded internationalization (`id` / `en`) with safe fallback.
 
 use std::collections::HashMap;
 use std::str::FromStr;

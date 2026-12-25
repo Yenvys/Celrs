@@ -1,4 +1,4 @@
-//! Zero-API Threads downloader: threadsdl public endpoint -> direct HTML OG meta -> omdown fallback.
+//! Threads downloader: threadsdl public endpoint -> direct HTML OG meta -> omdown fallback.
 
 use super::http::{
     MAX_MEDIA_BYTES, extract_meta_content, get_bytes, get_text, percent_encode, post_json,

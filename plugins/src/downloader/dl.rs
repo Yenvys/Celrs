@@ -146,7 +146,7 @@ fn handle_dl(ctx: &PluginContext) -> BotResult<()> {
                     "Kalau bukan link, bot mencari 5 hasil teratas YouTube — cukup reply list dengan _1 -mp4_ atau _1 -mp3_.",
                     "Link YouTube otomatis MP4 (tambah _-mp3_ untuk audio MP3); IG/TT >1 foto dikirim sebagai Album + audio MP3.",
                 ],
-                "Auto Media & Video Downloader (Zero-API)",
+                "Auto Media & Video Downloader",
             ));
         }
         Err(_) => {

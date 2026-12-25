@@ -2,7 +2,7 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 
 #[cel_plugin(
     name = "tagall",
-    aliases = ["tagall", "everyone"],
+    aliases = ["tagall", "everyone", "all"],
     category = "tools",
     scope = "group",
     admin_only = true,

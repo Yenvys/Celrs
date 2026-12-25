@@ -136,6 +136,11 @@ pub trait BotActions: Send + Sync {
             "pembuatan stiker tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    fn crop_media(&self, _opts: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "crop media tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn make_sticker_audio(&self, _args: &str) -> BotResult<Option<String>> {
         Err(cel_types::BotError::PluginExec(
             "stiker audio tidak tersedia di konteks ini".to_owned(),
@@ -184,6 +189,9 @@ pub trait BotActions: Send + Sync {
         Err(cel_types::BotError::Store(
             "pengaturan target watcher Claude tidak tersedia di konteks ini".to_owned(),
         ))
+    }
+    fn claude_watch_threads_status(&self) -> &'static str {
+        "AKTIF"
     }
     fn claude_watch_x_status(&self) -> &'static str {
         "OFF"

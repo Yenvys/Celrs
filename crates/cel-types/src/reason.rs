@@ -38,7 +38,7 @@ impl fmt::Display for DenyReason {
     }
 }
 
-/// Threat categories detected locally by the zero-API anti-bug scanner.
+/// Threat categories detected locally by the anti-bug scanner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityThreat {
     OversizedText,

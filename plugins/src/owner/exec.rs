@@ -143,6 +143,57 @@ fn normalize_tree_cmd(cmd: &str) -> String {
     format!("tree{extra}{}", &trimmed["tree".len()..])
 }
 
+fn is_tree_command(cmd: &str) -> bool {
+    let mut parts = cmd.trim_start().split_whitespace();
+    match parts.next() {
+        Some("tree" | "\\tree") => true,
+        Some("command") => parts.next() == Some("tree"),
+        _ => false,
+    }
+}
+
+fn normalize_tree_output(raw: &str) -> String {
+    raw.lines()
+        .map(|line| {
+            let clean = line.replace('\u{00a0}', " ");
+            let mut rest = clean.as_str();
+            let mut out = String::with_capacity(clean.len());
+            loop {
+                if let Some(after) = rest
+                    .strip_prefix("│   ")
+                    .or_else(|| rest.strip_prefix("|   "))
+                {
+                    out.push_str("│   ");
+                    rest = after;
+                } else if let Some(after) = rest.strip_prefix("    ") {
+                    out.push_str("    ");
+                    rest = after;
+                } else {
+                    break;
+                }
+            }
+            if let Some(after) = rest
+                .strip_prefix("├── ")
+                .or_else(|| rest.strip_prefix("|-- "))
+                .or_else(|| rest.strip_prefix("+---"))
+            {
+                out.push_str("├── ");
+                rest = after;
+            } else if let Some(after) = rest
+                .strip_prefix("└── ")
+                .or_else(|| rest.strip_prefix("`-- "))
+                .or_else(|| rest.strip_prefix("\\---"))
+            {
+                out.push_str("└── ");
+                rest = after;
+            }
+            out.push_str(rest);
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn strip_cwd_marker(raw_stdout: &str) -> (String, Option<PathBuf>) {
     let mut kept = Vec::new();
     let mut next_cwd = None;
@@ -330,6 +381,11 @@ fn handle_exec(ctx: &PluginContext) -> BotResult<()> {
 
     let raw_stdout = String::from_utf8_lossy(&stdout_buf);
     let (clean_stdout, next_cwd) = strip_cwd_marker(&raw_stdout);
+    let clean_stdout = if is_tree_command(&cmd) {
+        normalize_tree_output(&clean_stdout)
+    } else {
+        clean_stdout
+    };
 
     if let Some(ref next) = next_cwd
         && next.is_dir()
@@ -442,5 +498,23 @@ mod tests {
             "tree -L 2 -I 'target|.git|node_modules' ~/celrs | head -n 20"
         );
         assert_eq!(normalize_tree_cmd("treehouse"), "treehouse");
+    }
+
+    #[test]
+    fn normalizes_ascii_and_windows_tree_symbols() {
+        let ascii = ".\n|-- crates\n|   `-- cel-wa\n`-- plugins\n";
+        assert_eq!(
+            normalize_tree_output(ascii),
+            ".\n├── crates\n│   └── cel-wa\n└── plugins"
+        );
+        let win = "C:. \n+---crates\n|   \\---cel-wa\n\\---plugins";
+        assert_eq!(
+            normalize_tree_output(win),
+            "C:. \n├── crates\n│   └── cel-wa\n└── plugins"
+        );
+        assert!(is_tree_command("tree -L 3"));
+        assert!(is_tree_command("\\tree"));
+        assert!(is_tree_command("command tree"));
+        assert!(!is_tree_command("treehouse"));
     }
 }

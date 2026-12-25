@@ -14,11 +14,12 @@ fn handle_qc(ctx: &PluginContext) -> BotResult<()> {
     if !has_quoted && !has_media && ctx.query.trim().is_empty() {
         return ctx.reply(messages::format_usage(
             &ctx.prefix,
-            &format!("{} [teks | pack|author]", ctx.command),
+            &format!("{} [-crop] [teks | pack|author]", ctx.command),
             &[
                 &format!("{} (reply pesan siapa saja untuk di-quote)", ctx.command),
+                &format!("{} -crop (quote pesan foto dengan thumbnail penuh)", ctx.command),
                 &format!("{} Halo semuanya (quote pakai foto profil sendiri)", ctx.command),
-                &format!("{} Pack|Author (reply stiker -> rename watermark)", ctx.command),
+                &format!("{} -crop Pack|Author (reply stiker -> crop 1:1 + rename)", ctx.command),
             ],
             &[
                 "Mengambil foto profil dan nama target otomatis saat me-reply pesan.",

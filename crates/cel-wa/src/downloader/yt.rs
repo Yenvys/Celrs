@@ -1,4 +1,4 @@
-//! Zero-API YouTube downloader (-mp3 / -mp4): optional yt-dlp -> Innertube player -> omdown fallback.
+//! YouTube downloader (-mp3 / -mp4): optional yt-dlp -> Innertube player -> omdown fallback.
 
 use super::http::{MAX_MEDIA_BYTES, get_bytes, post_json};
 use super::media::{

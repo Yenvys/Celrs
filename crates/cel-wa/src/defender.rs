@@ -1,4 +1,4 @@
-//! Zero-API configurable anti-bug/virtex/flood defender for WhatsApp messages.
+//! Configurable anti-bug/virtex/flood defender for WhatsApp messages.
 
 use crate::actions::own_numbers;
 use crate::ban::BanState;

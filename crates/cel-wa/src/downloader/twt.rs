@@ -1,4 +1,4 @@
-//! Zero-API Twitter/X downloader: fxtwitter -> vxtwitter -> syndication -> omdown fallback.
+//! Twitter/X downloader: fxtwitter -> vxtwitter -> syndication -> omdown fallback.
 
 use super::http::{MAX_MEDIA_BYTES, get_bytes, get_text, resolve_redirect_url};
 use super::media::{MediaItem, ResolvedDownload, ensure_mp4_faststart};

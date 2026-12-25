@@ -18,11 +18,12 @@ fn handle_s(ctx: &PluginContext) -> BotResult<()> {
     if !has_media {
         return ctx.reply(messages::format_usage(
             &ctx.prefix,
-            &format!("{} [pack|author|crop]", ctx.command),
+            &format!("{} [-crop] [-t rentang] [pack|author]", ctx.command),
             &[
                 &format!("{} (reply/kirim foto atau video)", ctx.command),
                 &format!("{} crop (penuh 1:1 tanpa padding)", ctx.command),
-                &format!("{} PackKu|AuthorKu (rename watermark stiker)", ctx.command),
+                &format!("{} -crop 5-12 (crop 1:1 + potong detik 5-12)", ctx.command),
+                &format!("{} -crop PackKu|AuthorKu (crop 1:1 + watermark)", ctx.command),
             ],
             &["Video otomatis dipotong maks. 8 detik menjadi stiker animasi; _|_ mengubah pack & author EXIF."],
             "Pembuat & Watermark Stiker WhatsApp",

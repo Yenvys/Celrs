@@ -1,4 +1,4 @@
-//! Zero-API downloader orchestrator bridging `DownloadTarget` -> platform scraper -> WhatsApp media delivery.
+//! Downloader orchestrator bridging `DownloadTarget` -> platform scraper -> WhatsApp media delivery.
 
 pub mod fb;
 pub mod http;

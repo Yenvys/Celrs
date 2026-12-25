@@ -1,15 +1,22 @@
-//! Zero-API Threads recent-search watcher for `https://claude.ai/referral/...` links.
+//! Threads recent-search watcher for `https://claude.ai/referral/...` links.
+//!
+//! Supports optional authenticated cookies (`THREADS_COOKIE` / `THREADS_SESSIONID`),
+//! an external HTTPS relay (`RFR_RELAY_URL` + optional `RFR_RELAY_TOKEN`), and
+//! in-memory session/token caching to minimize requests from shared NAT IPs.
 
 use crate::downloader::http::{
-    extract_json_object_after, get_text, post_form, unescape_html_and_json_url,
+    extract_json_object_after, get_text, post_form, post_json, unescape_html_and_json_url,
 };
+use cel_core::unix_now_secs;
 use cel_plugin_api::{BotError, BotResult};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 
 const SEARCH_QUERY: &str = "claude referral";
 const SEARCH_PAGE_URL: &str = "https://www.threads.com/search?q=claude%20referral&serp_type=default";
 const GRAPHQL_URL: &str = "https://www.threads.com/graphql/query";
+const SESSION_CACHE_TTL_SECS: i64 = 1800;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeReferralHit {
@@ -19,15 +26,205 @@ pub struct ClaudeReferralHit {
     pub taken_at: i64,
 }
 
+#[derive(Clone)]
+struct CachedThreadsSession {
+    lsd: String,
+    doc_id: String,
+    vars: Value,
+    cookie_header: String,
+    csrf_token: String,
+    cookie_key: Option<String>,
+    fetched_at: i64,
+}
+
+static THREADS_SESSION: LazyLock<Mutex<Option<CachedThreadsSession>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub(crate) fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn is_rate_limit_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("please wait")
+}
+
+fn configured_threads_cookie() -> Option<String> {
+    if let Some(raw) = env_non_empty("THREADS_COOKIE") {
+        return Some(raw);
+    }
+    env_non_empty("THREADS_SESSIONID").map(|sid| {
+        if sid.contains("sessionid=") {
+            sid
+        } else {
+            format!("sessionid={sid}")
+        }
+    })
+}
+
+pub fn status_label() -> &'static str {
+    let has_relay = env_non_empty("RFR_RELAY_URL").is_some();
+    let has_cookie = configured_threads_cookie().is_some();
+    match (has_relay, has_cookie) {
+        (true, true) => "AKTIF (Relay + Cookie)",
+        (true, false) => "AKTIF (Relay)",
+        (false, true) => "AKTIF (Cookie)",
+        (false, false) => "AKTIF (Anonim)",
+    }
+}
+
+fn merge_cookies(base: Option<&str>, set_cookies: &[String]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut upsert = |raw: &str| {
+        let Some((k, v)) = raw.split_once('=') else {
+            return;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            return;
+        }
+        if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == key) {
+            existing.1 = val.to_owned();
+        } else {
+            pairs.push((key.to_owned(), val.to_owned()));
+        }
+    };
+
+    if let Some(raw_base) = base {
+        for part in raw_base.split(';') {
+            upsert(part);
+        }
+    }
+    for sc in set_cookies {
+        upsert(sc);
+    }
+
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn find_cookie_value<'a>(cookie_header: &'a str, name: &str) -> &'a str {
+    cookie_header
+        .split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find_map(|(k, v)| (k.trim() == name).then(|| v.trim()))
+        .unwrap_or("")
+}
+
 pub fn fetch_recent_referrals() -> BotResult<Vec<ClaudeReferralHit>> {
-    let page = get_text(
-        SEARCH_PAGE_URL,
-        &[
-            ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
-            ("Accept-Language", "en-US,en;q=0.9"),
-            ("Sec-Fetch-Mode", "navigate"),
-        ],
-    )?;
+    if let Some(relay_url) = env_non_empty("RFR_RELAY_URL") {
+        return fetch_via_relay(&relay_url);
+    }
+    fetch_via_direct()
+}
+
+fn fetch_via_relay(relay_url: &str) -> BotResult<Vec<ClaudeReferralHit>> {
+    let mut payload = serde_json::json!({
+        "query": SEARCH_QUERY,
+        "recent": 1,
+    });
+    if let Some(cookie) = configured_threads_cookie() {
+        payload["cookie"] = Value::String(cookie);
+    }
+
+    let auth_header = env_non_empty("RFR_RELAY_TOKEN").map(|tok| format!("Bearer {tok}"));
+    let mut headers: Vec<(&str, &str)> = vec![("Accept", "application/json")];
+    if let Some(ref auth) = auth_header {
+        headers.push(("Authorization", auth.as_str()));
+    }
+
+    let resp = post_json(relay_url, &payload, &headers)?;
+    if resp.status >= 400 {
+        let short: String = resp.body.trim().chars().take(180).collect();
+        return Err(BotError::Download(format!(
+            "Relay rfr HTTP {}: {short}",
+            resp.status
+        )));
+    }
+
+    if let Ok(root) = serde_json::from_str::<Value>(&resp.body)
+        && let Some(arr) = root["hits"].as_array()
+    {
+        return parse_relay_hits(arr);
+    }
+
+    parse_threads_search_json(&resp.body)
+}
+
+fn parse_relay_hits(arr: &[Value]) -> BotResult<Vec<ClaudeReferralHit>> {
+    let mut hits = Vec::new();
+    let mut seen_urls = HashSet::new();
+    for item in arr {
+        let Some(ref_url) = item["referral_url"].as_str().map(str::trim) else {
+            continue;
+        };
+        if ref_url.is_empty() || !seen_urls.insert(ref_url.to_owned()) {
+            continue;
+        }
+        hits.push(ClaudeReferralHit {
+            referral_url: ref_url.to_owned(),
+            username: item["username"].as_str().unwrap_or("unknown").trim().to_owned(),
+            post_url: item["post_url"].as_str().unwrap_or("").trim().to_owned(),
+            taken_at: item["taken_at"].as_i64().unwrap_or(0),
+        });
+    }
+    hits.sort_by(|a, b| b.taken_at.cmp(&a.taken_at));
+    Ok(hits)
+}
+
+fn fetch_via_direct() -> BotResult<Vec<ClaudeReferralHit>> {
+    let cookie_key = configured_threads_cookie();
+    let now = unix_now_secs();
+
+    let cached = {
+        let guard = THREADS_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|s| {
+            let fresh = now.saturating_sub(s.fetched_at) < SESSION_CACHE_TTL_SECS;
+            (fresh && s.cookie_key == cookie_key).then(|| s.clone())
+        })
+    };
+
+    if let Some(session) = cached {
+        match execute_graphql_search(&session) {
+            Ok(hits) => return Ok(hits),
+            Err(err) if is_rate_limit_message(&err.to_string()) => return Err(err),
+            Err(_) => {
+                if let Ok(mut guard) = THREADS_SESSION.lock() {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    let fresh_session = refresh_direct_session(cookie_key.as_deref())?;
+    if let Ok(mut guard) = THREADS_SESSION.lock() {
+        *guard = Some(fresh_session.clone());
+    }
+    execute_graphql_search(&fresh_session)
+}
+
+fn refresh_direct_session(cookie_key: Option<&str>) -> BotResult<CachedThreadsSession> {
+    let mut page_headers = vec![
+        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Sec-Fetch-Mode", "navigate"),
+    ];
+    if let Some(cookie) = cookie_key {
+        page_headers.push(("Cookie", cookie));
+    }
+
+    let page = get_text(SEARCH_PAGE_URL, &page_headers)?;
     if page.status >= 400 {
         return Err(BotError::Download(format!(
             "halaman search Threads HTTP {}",
@@ -43,17 +240,26 @@ pub fn fetch_recent_referrals() -> BotResult<Vec<ClaudeReferralHit>> {
 
     vars["query"] = Value::String(SEARCH_QUERY.to_owned());
     vars["recent"] = Value::from(1);
-    let vars_json = serde_json::to_string(&vars)?;
 
-    let cookie_header = page.set_cookies.join("; ");
-    let csrf_token = page
-        .set_cookies
-        .iter()
-        .find_map(|c| c.strip_prefix("csrftoken="))
-        .unwrap_or("");
+    let cookie_header = merge_cookies(cookie_key, &page.set_cookies);
+    let csrf_token = find_cookie_value(&cookie_header, "csrftoken").to_owned();
+
+    Ok(CachedThreadsSession {
+        lsd,
+        doc_id,
+        vars,
+        cookie_header,
+        csrf_token,
+        cookie_key: cookie_key.map(ToOwned::to_owned),
+        fetched_at: unix_now_secs(),
+    })
+}
+
+fn execute_graphql_search(session: &CachedThreadsSession) -> BotResult<Vec<ClaudeReferralHit>> {
+    let vars_json = serde_json::to_string(&session.vars)?;
 
     let mut headers = vec![
-        ("X-FB-LSD", lsd.as_str()),
+        ("X-FB-LSD", session.lsd.as_str()),
         ("X-IG-App-ID", "238260118697367"),
         ("X-FB-Friendly-Name", "BarcelonaSearchResultsWWWQuery"),
         ("Origin", "https://www.threads.com"),
@@ -62,18 +268,18 @@ pub fn fetch_recent_referrals() -> BotResult<Vec<ClaudeReferralHit>> {
         ("Sec-Fetch-Mode", "cors"),
         ("Sec-Fetch-Dest", "empty"),
     ];
-    if !csrf_token.is_empty() {
-        headers.push(("X-CSRFToken", csrf_token));
+    if !session.csrf_token.is_empty() {
+        headers.push(("X-CSRFToken", session.csrf_token.as_str()));
     }
-    if !cookie_header.is_empty() {
-        headers.push(("Cookie", &cookie_header));
+    if !session.cookie_header.is_empty() {
+        headers.push(("Cookie", session.cookie_header.as_str()));
     }
 
     let gql = post_form(
         GRAPHQL_URL,
         &[
-            ("lsd", lsd.as_str()),
-            ("doc_id", doc_id.as_str()),
+            ("lsd", session.lsd.as_str()),
+            ("doc_id", session.doc_id.as_str()),
             ("variables", vars_json.as_str()),
             ("fb_api_caller_class", "RelayModern"),
             ("fb_api_req_friendly_name", "BarcelonaSearchResultsWWWQuery"),
@@ -85,6 +291,17 @@ pub fn fetch_recent_referrals() -> BotResult<Vec<ClaudeReferralHit>> {
             "GraphQL search Threads HTTP {}",
             gql.status
         )));
+    }
+
+    if !gql.set_cookies.is_empty()
+        && let Ok(mut guard) = THREADS_SESSION.lock()
+        && let Some(cur) = guard.as_mut()
+    {
+        cur.cookie_header = merge_cookies(Some(&cur.cookie_header), &gql.set_cookies);
+        let next_csrf = find_cookie_value(&cur.cookie_header, "csrftoken").to_owned();
+        if !next_csrf.is_empty() {
+            cur.csrf_token = next_csrf;
+        }
     }
 
     parse_threads_search_json(&gql.body)
@@ -268,5 +485,21 @@ mod tests {
         let err_json = r#"{"errors":[{"message":"Rate limit exceeded"}]}"#;
         let err = parse_threads_search_json(err_json).unwrap_err();
         assert!(err.to_string().contains("Rate limit exceeded"));
+    }
+
+    #[test]
+    fn merges_cookies_and_extracts_csrf_cleanly() {
+        let merged = merge_cookies(
+            Some("sessionid=abc123; csrftoken=old"),
+            &[
+                "csrftoken=fresh_tok".to_owned(),
+                "rur=PRN".to_owned(),
+            ],
+        );
+        assert_eq!(merged, "sessionid=abc123; csrftoken=fresh_tok; rur=PRN");
+        assert_eq!(find_cookie_value(&merged, "csrftoken"), "fresh_tok");
+        assert!(is_rate_limit_message("GraphQL Threads HTTP 429"));
+        assert!(is_rate_limit_message("Rate limit exceeded"));
+        assert!(!is_rate_limit_message("token LSD tidak ditemukan"));
     }
 }

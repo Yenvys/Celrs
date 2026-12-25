@@ -1,4 +1,4 @@
-//! Zero-API Convertio visitor-session web fallback for 300+ formats and quota lookup.
+//! Convertio visitor-session web fallback for 300+ formats and quota lookup.
 
 use crate::downloader::http::{
     DEFAULT_UA, MAX_MEDIA_BYTES, MultipartValue, extract_attr, get_bytes, get_text,

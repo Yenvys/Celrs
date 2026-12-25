@@ -816,7 +816,12 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             let target = path_arg
                 .map(|p| resolve_path(&cwd, &home, prev.as_deref(), p))
                 .unwrap_or_else(|| cwd.clone());
-            let mut lines = vec![format!("{}/", target.display())];
+            let root_label = if path_arg.is_none() {
+                ".".to_owned()
+            } else {
+                format!("{}/", target.display())
+            };
+            let mut lines = vec![root_label];
             build_tree(&target, "", 0, max_depth, &mut lines);
             reply_chunked(ctx, &lines.join("\n"), true)
         }

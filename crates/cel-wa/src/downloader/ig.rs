@@ -1,4 +1,4 @@
-//! Zero-API Instagram downloader: embed/GraphQL direct scrape -> omdown fallback.
+//! Instagram downloader: embed/GraphQL direct scrape -> omdown fallback.
 
 use super::http::{
     MAX_MEDIA_BYTES, extract_json_object_after, extract_meta_content, get_bytes, get_text,

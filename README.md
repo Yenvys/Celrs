@@ -1,6 +1,6 @@
 # CelRust
 
-Base self-bot WhatsApp ringan, cepat, dan **zero-API** berbasis **Rust** dengan pemisahan definisi domain (`BotError`, `BotMode`, `DenyReason`, `SkipReason`, `ShutdownReason`), registrasi plugin compile-time via `#[cel_plugin(...)]` (`linkme`), isolasi `catch_unwind` per handler, `jemalloc` memory decay (Linux), dan sesi SQLite lokal via `whatsapp-rust` 0.8 (patched `vendor/`).
+Base self-bot WhatsApp ringan dan cepat berbasis **Rust** dengan pemisahan definisi domain (`BotError`, `BotMode`, `DenyReason`, `SkipReason`, `ShutdownReason`), registrasi plugin compile-time via `#[cel_plugin(...)]` (`linkme`), isolasi `catch_unwind` per handler, `jemalloc` memory decay (Linux), dan sesi SQLite lokal via `whatsapp-rust` 0.8 (patched `vendor/`).
 
 ## Struktur Direktori
 

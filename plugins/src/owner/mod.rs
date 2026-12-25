@@ -15,7 +15,7 @@ pub mod rfr;
 pub mod spyrvo;
 pub mod vps;
 
-const CHUNK_CHARS: usize = 3900;
+const CHUNK_CHARS: usize = 60_000;
 
 pub fn reply_chunked(ctx: &PluginContext, text: &str, code_block: bool) -> BotResult<()> {
     let chars: Vec<char> = text.chars().collect();

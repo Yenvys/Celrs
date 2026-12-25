@@ -1,4 +1,4 @@
-//! Zero-API inbound anti-bug, virtex, and invisible-character scanner.
+//! Inbound anti-bug, virtex, and invisible-character scanner.
 
 use cel_types::SecurityThreat;
 

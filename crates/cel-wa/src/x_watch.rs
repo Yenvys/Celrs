@@ -4,7 +4,7 @@
 //! a `lightpanda` binary is available (`LIGHTPANDA_BIN`, `/usr/local/bin/lightpanda`, or `PATH`).
 
 use crate::downloader::http::resolve_redirect_url;
-use crate::threads_watch::{ClaudeReferralHit, extract_claude_referrals};
+use crate::threads_watch::{ClaudeReferralHit, env_non_empty, extract_claude_referrals};
 use cel_plugin_api::{BotError, BotResult};
 use std::collections::HashSet;
 use std::fs;
@@ -15,13 +15,6 @@ use std::time::Duration;
 const X_SEARCH_URL: &str = "https://x.com/search?q=https%3A%2F%2Fclaude.ai%2Freferral%2F&f=live";
 const LIGHTPANDA_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_TCO_PER_ARTICLE: usize = 4;
-
-fn env_non_empty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
 
 pub fn lightpanda_bin() -> Option<PathBuf> {
     if let Some(custom) = env_non_empty("LIGHTPANDA_BIN") {

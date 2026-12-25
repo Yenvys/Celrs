@@ -13,19 +13,20 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
     let arg = ctx.args.first().map(|s| s.to_ascii_lowercase());
     let enabled = ctx.actions.claude_watch_enabled();
     let target = ctx.actions.claude_watch_target();
+    let threads_status = ctx.actions.claude_watch_threads_status();
     let x_status = ctx.actions.claude_watch_x_status();
 
     match arg.as_deref() {
         Some("on" | "1" | "aktif" | "enable" | "start") => {
             if enabled {
                 return ctx.reply(messages::warn(&format!(
-                    "*Claude Referral Watcher* sudah *AKTIF*.\n> • Target: _{target}_\n> • Interval: _1 menit_ (umur < 1 jam)\n> • Sumber X: _{x_status}_"
+                    "*Claude Referral Watcher* sudah *AKTIF*.\n> • Target: _{target}_\n> • Threads: _{threads_status}_\n> • Sumber X: _{x_status}_"
                 )));
             }
             ctx.actions.set_claude_watch(true)?;
             let _ = ctx.react("✅");
             ctx.reply(messages::ok(&format!(
-                "*Claude Referral Watcher* diaktifkan.\n> • Target: _{target}_\n> • Interval: _1 menit_ (umur < 1 jam, cek pertama berjalan sekarang)\n> • Sumber X: _{x_status}_"
+                "*Claude Referral Watcher* diaktifkan.\n> • Target: _{target}_\n> • Threads: _{threads_status}_ (cek pertama berjalan sekarang)\n> • Sumber X: _{x_status}_"
             )))
         }
         Some("off" | "0" | "mati" | "disable" | "stop") => {
@@ -93,8 +94,8 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
                     if enabled { "AKTIF" } else { "NONAKTIF" }
                 ),
                 &format!("Target kirim: _{target}_"),
-                "Filter umur: _< 1 jam_ · Interval: _1 menit_",
-                &format!("Threads: _AKTIF_ · X: _{x_status}_"),
+                "Filter umur: _< 1 jam_ · Interval: _~90 detik (RFR_INTERVAL_SECS)_",
+                &format!("Threads: _{threads_status}_ · X: _{x_status}_"),
             ],
             "Claude Threads & X Watcher",
         )),

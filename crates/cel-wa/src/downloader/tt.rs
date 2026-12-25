@@ -1,4 +1,4 @@
-//! Zero-API TikTok downloader: direct HTML hydration -> TikWM public form -> omdown fallback.
+//! TikTok downloader: direct HTML hydration -> TikWM public form -> omdown fallback.
 
 use super::http::{
     MAX_MEDIA_BYTES, extract_json_object_after, get_bytes, get_text, post_form,

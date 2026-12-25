@@ -1,4 +1,4 @@
-//! Zero-API Facebook downloader: direct HTML scrape -> savefbs web -> omdown fallback.
+//! Facebook downloader: direct HTML scrape -> savefbs web -> omdown fallback.
 
 use super::http::{
     MAX_MEDIA_BYTES, extract_attr, extract_meta_content, get_bytes, get_text, post_json,

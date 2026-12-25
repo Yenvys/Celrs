@@ -1,4 +1,4 @@
-//! Target & format definitions for zero-API social media and YouTube downloaders.
+//! Target & format definitions for social media and YouTube downloaders.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadPlatform {

@@ -1,15 +1,17 @@
-//! Sticker makers (`s`, `sa`, `qc`, `sm`) running purely on local `ffmpeg` + WhatsApp protos.
+//! Sticker makers (`s`, `sa`, `qc`, `sm`, `crop`) running purely on local `ffmpeg` + WhatsApp protos.
 
 use crate::ban::BanState;
 use crate::downloader::http::get_bytes;
 use crate::downloader::media::{TempFile, ffmpeg_bin, send_checked};
 use crate::identity;
+use crate::img_fx::probe_dimensions;
 use crate::media_ops::{
     IncomingMedia, SourceKind, download_target_media, ext_from_mime, run_ffmpeg_convert,
-    sticker_message_from_upload,
+    run_ffmpeg_io, sticker_message_from_upload,
 };
 use crate::serializer::extract_text_body;
 use crate::throttle::SendThrottle;
+use cel_core::format_bytes;
 use cel_plugin_api::{BotError, BotResult};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -20,7 +22,9 @@ use whatsapp_rust::UploadOptions;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::features::{ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
-use whatsapp_rust::media::{AudioOptions, audio_message};
+use whatsapp_rust::media::{
+    AudioOptions, ImageOptions, VideoOptions, audio_message, image_message, video_message,
+};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
@@ -291,104 +295,345 @@ fn ogg_opus_duration_secs(bytes: &[u8]) -> u32 {
     ((bytes.len() / 6000) as u32).clamp(1, MAX_AUDIO_STICKER_SECS)
 }
 
-pub(crate) fn encode_sticker_webp(media: &IncomingMedia, crop: bool) -> BotResult<(Vec<u8>, bool)> {
-    if media.kind == SourceKind::Sticker && !crop {
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CropArgs {
+    pub as_sticker: bool,
+    pub as_ptt: bool,
+    pub start_secs: Option<f64>,
+    pub end_secs: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub is_range: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StickerOpts {
+    pub crop: bool,
+    pub pack: String,
+    pub author: String,
+    pub start_secs: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub has_watermark: bool,
+    pub cleaned_text: String,
+}
+
+fn is_explicit_crop_flag(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "-crop"
+            | "--crop"
+            | "-fill"
+            | "--fill"
+            | "-kotak"
+            | "--kotak"
+            | "-square"
+            | "--square"
+            | "-1:1"
+            | "--1:1"
+    )
+}
+
+fn is_bare_crop_word(tok: &str) -> bool {
+    matches!(
+        tok.trim_start_matches('-').to_ascii_lowercase().as_str(),
+        "crop" | "fill" | "kotak" | "square" | "1:1"
+    )
+}
+
+pub fn extract_crop_flag(raw: &str) -> (bool, String) {
+    let mut crop = false;
+    let mut kept = Vec::new();
+    for tok in raw.split_whitespace() {
+        if is_explicit_crop_flag(tok) {
+            crop = true;
+        } else {
+            kept.push(tok);
+        }
+    }
+    (crop, kept.join(" "))
+}
+
+pub fn parse_time_token(token: &str) -> Option<f64> {
+    let s = token
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, 's' | 'S'));
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return None;
+        }
+        // Require at least 2 digits in the seconds field (e.g. 0:30) so `1:1` is never parsed as 61s.
+        let sec_int = parts.last()?.split('.').next()?;
+        if sec_int.len() < 2 {
+            return None;
+        }
+        let nums: Option<Vec<f64>> = parts.iter().map(|p| p.parse::<f64>().ok()).collect();
+        let nums = nums?;
+        if nums.iter().any(|n| !n.is_finite() || *n < 0.0) {
+            return None;
+        }
+        return match nums.as_slice() {
+            [m, sec] => Some(m * 60.0 + sec),
+            [h, m, sec] => Some(h * 3600.0 + m * 60.0 + sec),
+            _ => None,
+        };
+    }
+    let val: f64 = s.parse().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
+}
+
+fn parse_range_or_duration_pair(raw: &str) -> Option<(Option<f64>, Option<f64>, Option<f64>, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('-').or_else(|| trimmed.split_once('~')) {
+        let mut s = parse_time_token(lhs)?;
+        let rhs_trim = rhs.trim();
+        if rhs_trim.is_empty() {
+            return Some((Some(s), None, None, true));
+        }
+        let mut e = parse_time_token(rhs_trim)?;
+        if s > e {
+            std::mem::swap(&mut s, &mut e);
+        }
+        let dur = (e - s).max(0.1);
+        return Some((Some(s), Some(e), Some(dur), true));
+    }
+    let val = parse_time_token(trimmed)?;
+    (val > 0.0).then_some((Some(0.0), Some(val), Some(val), false))
+}
+
+pub fn parse_crop_args(raw: &str) -> CropArgs {
+    let mut out = CropArgs::default();
+    let mut time_tokens: Vec<&str> = Vec::new();
+    for tok in raw.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        if matches!(lower.as_str(), "-s" | "--sticker" | "stiker" | "sticker") {
+            out.as_sticker = true;
+        } else if matches!(lower.as_str(), "-vn" | "--vn" | "ptt") {
+            out.as_ptt = true;
+        } else {
+            time_tokens.push(tok);
+        }
+    }
+
+    let joined = time_tokens.join(" ");
+    // Try spaced range like `0:30 - 1:00` first, then token-by-token.
+    if let Some(parsed) = parse_range_or_duration_pair(&joined) {
+        out.start_secs = parsed.0;
+        out.end_secs = parsed.1;
+        out.duration_secs = parsed.2;
+        out.is_range = parsed.3;
+        return out;
+    }
+
+    for tok in time_tokens {
+        if let Some(parsed) = parse_range_or_duration_pair(tok) {
+            out.start_secs = parsed.0;
+            out.end_secs = parsed.1;
+            out.duration_secs = parsed.2;
+            out.is_range = parsed.3;
+            break;
+        }
+    }
+    out
+}
+
+pub fn parse_sticker_opts(raw: &str, default_pack: &str) -> StickerOpts {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let has_pipe = raw.contains('|');
+    let mut crop = false;
+    let mut start_secs = None;
+    let mut duration_secs = None;
+    let mut kept: Vec<&str> = Vec::new();
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let lower = tok.to_ascii_lowercase();
+        if is_explicit_crop_flag(tok) || (!has_pipe && is_bare_crop_word(tok)) {
+            crop = true;
+            i += 1;
+            continue;
+        }
+        if matches!(lower.as_str(), "-t" | "-trim" | "--trim")
+            && i + 1 < tokens.len()
+            && let Some((s, _e, dur, _)) = parse_range_or_duration_pair(tokens[i + 1])
+        {
+            start_secs = s;
+            duration_secs = dur;
+            i += 2;
+            continue;
+        }
+        if !has_pipe
+            && start_secs.is_none()
+            && duration_secs.is_none()
+            && let Some((s, _e, dur, _)) = parse_range_or_duration_pair(tok)
+        {
+            start_secs = s;
+            duration_secs = dur;
+            i += 1;
+            continue;
+        }
+        kept.push(tok);
+        i += 1;
+    }
+
+    let cleaned_text = kept.join(" ");
+    let (pack, author, has_watermark) = match parse_watermark_split(&cleaned_text) {
+        Some((p, a)) => (p, a, true),
+        None => (default_pack.to_owned(), String::new(), false),
+    };
+
+    StickerOpts {
+        crop,
+        pack,
+        author,
+        start_secs,
+        duration_secs,
+        has_watermark,
+        cleaned_text,
+    }
+}
+
+fn fmt_sec_short(sec: f64) -> String {
+    let s = sec.max(0.0);
+    let m = (s / 60.0).floor() as u64;
+    let rem = s - (m as f64) * 60.0;
+    if m > 0 {
+        let rem_str = if (rem.fract()).abs() < 0.05 {
+            format!("{:02}", rem.round() as u64)
+        } else {
+            let trimmed = format!("{rem:.2}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned();
+            if rem < 10.0 {
+                format!("0{trimmed}")
+            } else {
+                trimmed
+            }
+        };
+        format!("{m}:{rem_str}")
+    } else {
+        let trimmed = format!("{s:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned();
+        format!("{trimmed}s")
+    }
+}
+
+fn build_trim_io_args(
+    start_secs: Option<f64>,
+    duration_secs: Option<f64>,
+    max_duration: Option<f64>,
+) -> (Vec<String>, Vec<String>) {
+    let mut in_args = Vec::new();
+    let mut out_args = Vec::new();
+    if let Some(s) = start_secs
+        && s > 0.0
+    {
+        in_args.push("-ss".to_owned());
+        in_args.push(format!("{s:.3}"));
+    }
+    let effective_dur = match (duration_secs, max_duration) {
+        (Some(d), Some(m)) => Some(d.min(m)),
+        (Some(d), None) => Some(d),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    };
+    if let Some(d) = effective_dur
+        && d > 0.0
+    {
+        out_args.push("-t".to_owned());
+        out_args.push(format!("{d:.3}"));
+    }
+    (in_args, out_args)
+}
+
+pub(crate) fn encode_sticker_webp_opts(
+    media: &IncomingMedia,
+    crop: bool,
+    start_secs: Option<f64>,
+    duration_secs: Option<f64>,
+) -> BotResult<(Vec<u8>, bool)> {
+    let has_trim = start_secs.is_some_and(|s| s > 0.0) || duration_secs.is_some();
+    if media.kind == SourceKind::Sticker && !crop && !has_trim {
         return Ok((media.bytes.clone(), media.is_animated));
     }
 
     let in_ext = ext_from_mime(&media.mime, "bin").to_owned();
     let vf = if crop {
-        "scale=512:512:force_original_aspect_ratio=increase,crop=512:512"
+        "scale=512:512:force_original_aspect_ratio=increase,crop=512:512,setsar=1"
     } else {
         "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
     };
 
-    match media.kind {
-        SourceKind::Video => {
-            let filter = format!("fps=15,{vf},format=rgba");
-            let bytes = run_ffmpeg_convert(
-                &media.bytes,
-                &in_ext,
-                "webp",
-                &[
-                    "-t",
-                    "8",
-                    "-vf",
-                    &filter,
-                    "-loop",
-                    "0",
-                    "-preset",
-                    "default",
-                    "-an",
-                    "-vsync",
-                    "0",
-                    "-c:v",
-                    "libwebp",
-                ],
-            )?;
-            Ok((bytes, true))
-        }
-        SourceKind::Image | SourceKind::Sticker => {
-            if media.is_animated {
-                let filter = format!("fps=15,{vf},format=rgba");
-                let bytes = run_ffmpeg_convert(
-                    &media.bytes,
-                    &in_ext,
-                    "webp",
-                    &[
-                        "-t",
-                        "8",
-                        "-vf",
-                        &filter,
-                        "-loop",
-                        "0",
-                        "-preset",
-                        "default",
-                        "-an",
-                        "-vsync",
-                        "0",
-                        "-c:v",
-                        "libwebp",
-                    ],
-                )?;
-                Ok((bytes, true))
-            } else {
-                let filter = format!("{vf},format=rgba");
-                let bytes = run_ffmpeg_convert(
-                    &media.bytes,
-                    &in_ext,
-                    "webp",
-                    &["-vf", &filter, "-frames:v", "1", "-c:v", "libwebp"],
-                )?;
-                Ok((bytes, false))
-            }
-        }
-        _ => Err(BotError::PluginExec(
+    let is_anim_source =
+        media.kind == SourceKind::Video || (matches!(media.kind, SourceKind::Image | SourceKind::Sticker) && media.is_animated);
+
+    if is_anim_source {
+        let filter = format!("fps=15,{vf},format=rgba");
+        let (in_own, mut out_own) = build_trim_io_args(start_secs, duration_secs, Some(8.0));
+        out_own.extend([
+            "-vf".to_owned(),
+            filter,
+            "-loop".to_owned(),
+            "0".to_owned(),
+            "-preset".to_owned(),
+            "default".to_owned(),
+            "-an".to_owned(),
+            "-vsync".to_owned(),
+            "0".to_owned(),
+            "-c:v".to_owned(),
+            "libwebp".to_owned(),
+        ]);
+        let in_refs: Vec<&str> = in_own.iter().map(String::as_str).collect();
+        let out_refs: Vec<&str> = out_own.iter().map(String::as_str).collect();
+        let bytes = run_ffmpeg_io(&media.bytes, &in_ext, "webp", &in_refs, &out_refs)?;
+        Ok((bytes, true))
+    } else if matches!(media.kind, SourceKind::Image | SourceKind::Sticker) {
+        let filter = format!("{vf},format=rgba");
+        let bytes = run_ffmpeg_convert(
+            &media.bytes,
+            &in_ext,
+            "webp",
+            &["-vf", &filter, "-frames:v", "1", "-c:v", "libwebp"],
+        )?;
+        Ok((bytes, false))
+    } else {
+        Err(BotError::PluginExec(
             "media harus berupa gambar, video, atau stiker".to_owned(),
-        )),
+        ))
     }
 }
 
-fn encode_opus_audio(bytes: &[u8], in_ext: &str) -> BotResult<(Vec<u8>, u32)> {
-    let ogg = run_ffmpeg_convert(
-        bytes,
-        in_ext,
-        "ogg",
-        &[
-            "-vn",
-            "-t",
-            "36",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "48k",
-            "-ac",
-            "1",
-            "-ar",
-            "48000",
-        ],
-    )
-    .map_err(|e| {
+fn encode_opus_audio_opts(
+    bytes: &[u8],
+    in_ext: &str,
+    start_secs: Option<f64>,
+    duration_secs: Option<f64>,
+) -> BotResult<(Vec<u8>, u32)> {
+    let (in_own, mut out_own) =
+        build_trim_io_args(start_secs, duration_secs, Some(f64::from(MAX_AUDIO_STICKER_SECS)));
+    out_own.extend([
+        "-vn".to_owned(),
+        "-c:a".to_owned(),
+        "libopus".to_owned(),
+        "-b:a".to_owned(),
+        "48k".to_owned(),
+        "-ac".to_owned(),
+        "1".to_owned(),
+        "-ar".to_owned(),
+        "48000".to_owned(),
+    ]);
+    let in_refs: Vec<&str> = in_own.iter().map(String::as_str).collect();
+    let out_refs: Vec<&str> = out_own.iter().map(String::as_str).collect();
+    let ogg = run_ffmpeg_io(bytes, in_ext, "ogg", &in_refs, &out_refs).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("does not contain any stream") || msg.contains("matches no streams") {
             BotError::PluginExec("video ini tidak memiliki track audio".to_owned())
@@ -598,6 +843,7 @@ async fn try_rename_target_sticker(
     throttle: &SendThrottle,
     ban: &BanState,
     raw_text: &str,
+    crop: bool,
 ) -> Option<BotResult<()>> {
     let (pack, author) = parse_watermark_split(raw_text)?;
     let candidate = msg_ctx
@@ -621,11 +867,31 @@ async fn try_rename_target_sticker(
     };
 
     let is_anim = stk.is_animated.unwrap_or(false);
+    let mime = stk
+        .mimetype
+        .clone()
+        .unwrap_or_else(|| "image/webp".to_owned());
     let existing_audio = stk.audio.clone();
-    let webp = match tokio::task::spawn_blocking(move || inject_webp_exif(&raw_bytes, &pack, &author))
-        .await
-    {
-        Ok(w) => w,
+    let webp_res = tokio::task::spawn_blocking(move || {
+        let base_webp = if crop {
+            let media = IncomingMedia {
+                bytes: raw_bytes,
+                kind: SourceKind::Sticker,
+                mime,
+                filename: "sticker.webp".to_owned(),
+                is_animated: is_anim,
+            };
+            encode_sticker_webp_opts(&media, true, None, None)?.0
+        } else {
+            raw_bytes
+        };
+        Ok::<_, BotError>(inject_webp_exif(&base_webp, &pack, &author))
+    })
+    .await;
+
+    let webp = match webp_res {
+        Ok(Ok(w)) => w,
+        Ok(Err(err)) => return Some(Err(err)),
         Err(err) => {
             return Some(Err(BotError::PluginExec(format!(
                 "worker exif watermark gagal: {err}"
@@ -680,7 +946,18 @@ pub async fn make_sticker_and_send(
     opts: &str,
     default_pack: &str,
 ) -> BotResult<()> {
-    if let Some(res) = try_rename_target_sticker(msg_ctx, throttle, ban, opts).await {
+    let parsed = parse_sticker_opts(opts, default_pack);
+    let has_trim = parsed.start_secs.is_some() || parsed.duration_secs.is_some();
+    if !has_trim
+        && let Some(res) = try_rename_target_sticker(
+            msg_ctx,
+            throttle,
+            ban,
+            &parsed.cleaned_text,
+            parsed.crop,
+        )
+        .await
+    {
         return res;
     }
     if let Some(res) = crate::sticker_pack::try_make_sticker_pack_from_quoted_album(
@@ -696,15 +973,14 @@ pub async fn make_sticker_and_send(
     }
 
     let media = download_target_media(msg_ctx).await?;
-    let (pack, author) = parse_watermark_split(opts)
-        .unwrap_or_else(|| (default_pack.to_owned(), String::new()));
-    let crop = !opts.contains('|')
-        && opts
-            .split_whitespace()
-            .any(|w| matches!(w.trim_start_matches('-').to_ascii_lowercase().as_str(), "crop" | "fill"));
+    let crop = parsed.crop;
+    let pack = parsed.pack;
+    let author = parsed.author;
+    let start_secs = parsed.start_secs;
+    let duration_secs = parsed.duration_secs;
 
     let (webp, is_anim) = tokio::task::spawn_blocking(move || {
-        let (w, anim) = encode_sticker_webp(&media, crop)?;
+        let (w, anim) = encode_sticker_webp_opts(&media, crop, start_secs, duration_secs)?;
         Ok::<_, BotError>((inject_webp_exif(&w, &pack, &author), anim))
     })
     .await
@@ -732,7 +1008,41 @@ pub async fn make_sticker_audio_and_send(
     args: &str,
     default_pack: &str,
 ) -> BotResult<Option<String>> {
-    if let Some(res) = try_rename_target_sticker(msg_ctx, throttle, ban, args).await {
+    let parsed = parse_sticker_opts(args, default_pack);
+    let has_trim = parsed.start_secs.is_some() || parsed.duration_secs.is_some();
+
+    if matches!(
+        parsed.cleaned_text.trim().to_ascii_lowercase().as_str(),
+        "batal" | "cancel" | "stop"
+    ) {
+        let chat = msg_ctx.info.source.chat.to_string();
+        let sender = identity::resolve_sender(msg_ctx).await;
+        let sender_key = if sender.num.is_empty() {
+            msg_ctx.info.source.sender.to_string()
+        } else {
+            sender.num
+        };
+        let key = session_key(&chat, &sender_key);
+        if take_audio_session(&key).is_some() {
+            return Ok(Some(cel_core::messages::ok(
+                "Sesi Audio Sticker dibatalkan.",
+            )));
+        }
+        return Ok(Some(cel_core::messages::warn(
+            "Tidak ada sesi Audio Sticker yang aktif.",
+        )));
+    }
+
+    if !has_trim
+        && let Some(res) = try_rename_target_sticker(
+            msg_ctx,
+            throttle,
+            ban,
+            &parsed.cleaned_text,
+            parsed.crop,
+        )
+        .await
+    {
         return res.map(|()| None);
     }
 
@@ -745,22 +1055,11 @@ pub async fn make_sticker_audio_and_send(
     };
     let key = session_key(&chat, &sender_key);
 
-    if matches!(
-        args.trim().to_ascii_lowercase().as_str(),
-        "batal" | "cancel" | "stop"
-    ) {
-        if take_audio_session(&key).is_some() {
-            return Ok(Some(cel_core::messages::ok(
-                "Sesi Audio Sticker dibatalkan.",
-            )));
-        }
-        return Ok(Some(cel_core::messages::warn(
-            "Tidak ada sesi Audio Sticker yang aktif.",
-        )));
-    }
-
-    let (pack, author) = parse_watermark_split(args)
-        .unwrap_or_else(|| (default_pack.to_owned(), String::new()));
+    let crop = parsed.crop;
+    let pack = parsed.pack;
+    let author = parsed.author;
+    let start_secs = parsed.start_secs;
+    let duration_secs = parsed.duration_secs;
     let media = download_target_media(msg_ctx).await?;
     let in_ext = ext_from_mime(&media.mime, "bin").to_owned();
 
@@ -768,8 +1067,8 @@ pub async fn make_sticker_audio_and_send(
         SourceKind::Video => {
             let bytes = media.bytes.clone();
             let (webp, is_anim, ogg, secs) = tokio::task::spawn_blocking(move || {
-                let (w, anim) = encode_sticker_webp(&media, false)?;
-                let (o, s) = encode_opus_audio(&bytes, &in_ext)?;
+                let (w, anim) = encode_sticker_webp_opts(&media, crop, start_secs, duration_secs)?;
+                let (o, s) = encode_opus_audio_opts(&bytes, &in_ext, start_secs, duration_secs)?;
                 Ok::<_, BotError>((inject_webp_exif(&w, &pack, &author), anim, o, s))
             })
             .await
@@ -780,20 +1079,20 @@ pub async fn make_sticker_audio_and_send(
         }
         SourceKind::Image | SourceKind::Sticker => {
             let (webp, is_anim) = tokio::task::spawn_blocking(move || {
-                let (w, anim) = encode_sticker_webp(&media, false)?;
+                let (w, anim) = encode_sticker_webp_opts(&media, crop, start_secs, duration_secs)?;
                 Ok::<_, BotError>((inject_webp_exif(&w, &pack, &author), anim))
             })
             .await
             .map_err(|e| BotError::PluginExec(format!("worker stiker gagal: {e}")))??;
 
             set_audio_session(key, webp, is_anim);
-            Ok(Some(
+            let crop_note = if crop { " (crop 1:1)" } else { "" };
+            Ok(Some(format!(
                 "♯ *SESI AUDIO STICKER*\n\
-                 > Media visual siap digunakan.\n\
+                 > Media visual{crop_note} siap digunakan.\n\
                  > Sekarang *reply/kirim audio atau voice note* dalam 60 detik (maks. 36 detik).\n\
                  > _Ketik .sa batal untuk membatalkan._"
-                    .to_owned(),
-            ))
+            )))
         }
         SourceKind::Audio => {
             let Some(session) = take_audio_session(&key) else {
@@ -802,10 +1101,11 @@ pub async fn make_sticker_audio_and_send(
                         .to_owned(),
                 ));
             };
-            let (ogg, secs) =
-                tokio::task::spawn_blocking(move || encode_opus_audio(&media.bytes, &in_ext))
-                    .await
-                    .map_err(|e| BotError::PluginExec(format!("worker audio gagal: {e}")))??;
+            let (ogg, secs) = tokio::task::spawn_blocking(move || {
+                encode_opus_audio_opts(&media.bytes, &in_ext, start_secs, duration_secs)
+            })
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker audio gagal: {e}")))??;
 
             send_audio_sticker(
                 msg_ctx,
@@ -875,7 +1175,7 @@ pub async fn try_consume_audio_session(
         }
     };
 
-    let conv = tokio::task::spawn_blocking(move || encode_opus_audio(&bytes, &in_ext)).await;
+    let conv = tokio::task::spawn_blocking(move || encode_opus_audio_opts(&bytes, &in_ext, None, None)).await;
     let (ogg, secs) = match conv {
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {
@@ -1040,6 +1340,7 @@ fn render_quote_bubble_webp(
     time_label: &str,
     avatar_bytes: Option<&[u8]>,
     media_preview_bytes: Option<&[u8]>,
+    crop_preview: bool,
 ) -> BotResult<Vec<u8>> {
     let Some(ffmpeg) = ffmpeg_bin() else {
         return Err(BotError::PluginExec(
@@ -1137,11 +1438,12 @@ fn render_quote_bubble_webp(
     let mut cur_bubble = "b1".to_owned();
 
     if has_img {
-        bubble_chain.push_str(&format!(
-            ";[3:v]scale=360:{img_h}:force_original_aspect_ratio=decrease,format=rgba,\
-             pad=360:{img_h}:(ow-iw)/2:(oh-ih)/2:color=0x162026@1.0[thumb];\
-             [{cur_bubble}][thumb]overlay=18:46:format=auto[b_img]"
-        ));
+        let thumb_filter = if crop_preview {
+            format!(";[3:v]scale=360:{img_h}:force_original_aspect_ratio=increase,crop=360:{img_h},format=rgba[thumb];[{cur_bubble}][thumb]overlay=18:46:format=auto[b_img]")
+        } else {
+            format!(";[3:v]scale=360:{img_h}:force_original_aspect_ratio=decrease,format=rgba,pad=360:{img_h}:(ow-iw)/2:(oh-ih)/2:color=0x162026@1.0[thumb];[{cur_bubble}][thumb]overlay=18:46:format=auto[b_img]")
+        };
+        bubble_chain.push_str(&thumb_filter);
         cur_bubble = "b_img".to_owned();
     }
 
@@ -1222,11 +1524,14 @@ pub async fn make_quote_chat_and_send(
     custom_text: &str,
     default_pack: &str,
 ) -> BotResult<()> {
-    if let Some(res) = try_rename_target_sticker(msg_ctx, throttle, ban, custom_text).await {
+    let (crop, cleaned_custom) = extract_crop_flag(custom_text);
+    if let Some(res) =
+        try_rename_target_sticker(msg_ctx, throttle, ban, &cleaned_custom, crop).await
+    {
         return res;
     }
 
-    let custom = custom_text.trim();
+    let custom = cleaned_custom.trim();
     let quoted_ci = msg_ctx.message.context_info();
     let quoted_msg = quoted_ci.and_then(|ci| ci.quoted_message.as_option());
 
@@ -1313,6 +1618,7 @@ pub async fn make_quote_chat_and_send(
             &hhmm,
             avatar.as_deref(),
             media_preview.as_deref(),
+            crop,
         )?;
         Ok::<_, BotError>(inject_webp_exif(&raw, &pack, ""))
     })
@@ -1334,7 +1640,12 @@ pub async fn make_quote_chat_and_send(
     Ok(())
 }
 
-fn render_meme_webp(media: &IncomingMedia, top: Option<&str>, bottom: Option<&str>) -> BotResult<Vec<u8>> {
+fn render_meme_webp(
+    media: &IncomingMedia,
+    top: Option<&str>,
+    bottom: Option<&str>,
+    crop: bool,
+) -> BotResult<Vec<u8>> {
     if !matches!(media.kind, SourceKind::Image | SourceKind::Sticker) {
         return Err(BotError::PluginExec(
             "stiker meme hanya mendukung gambar atau stiker statis".to_owned(),
@@ -1367,7 +1678,11 @@ fn render_meme_webp(media: &IncomingMedia, top: Option<&str>, bottom: Option<&st
     let mut top_tmp: Option<TempFile> = None;
     let mut bot_tmp: Option<TempFile> = None;
     let mut vf_parts = vec![
-        "scale=512:512:force_original_aspect_ratio=decrease".to_owned(),
+        if crop {
+            "scale=512:512:force_original_aspect_ratio=increase,crop=512:512,setsar=1".to_owned()
+        } else {
+            "scale=512:512:force_original_aspect_ratio=decrease".to_owned()
+        },
         "format=rgba".to_owned(),
     ];
 
@@ -1393,10 +1708,12 @@ fn render_meme_webp(media: &IncomingMedia, top: Option<&str>, bottom: Option<&st
         bot_tmp = Some(tf);
     }
 
-    vf_parts.push(
-        "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
-            .to_owned(),
-    );
+    if !crop {
+        vf_parts.push(
+            "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
+                .to_owned(),
+        );
+    }
 
     let vf = vf_parts.join(",");
     let bytes = run_ffmpeg_convert(
@@ -1417,20 +1734,23 @@ pub async fn make_sticker_meme_and_send(
     raw_text: &str,
     default_pack: &str,
 ) -> BotResult<()> {
-    if let Some(res) = try_rename_target_sticker(msg_ctx, throttle, ban, raw_text).await {
+    let (crop, cleaned_text) = extract_crop_flag(raw_text);
+    if let Some(res) =
+        try_rename_target_sticker(msg_ctx, throttle, ban, &cleaned_text, crop).await
+    {
         return res;
     }
 
-    let Some((top, bottom)) = parse_meme_split(raw_text) else {
+    let Some((top, bottom)) = parse_meme_split(&cleaned_text) else {
         return Err(BotError::PluginExec(
-            "masukkan teks meme, misal: _.sm atas | bawah_".to_owned(),
+            "masukkan teks meme, misal: _.sm atas | bawah_ (tambah _-crop_ untuk crop 1:1)".to_owned(),
         ));
     };
 
     let media = download_target_media(msg_ctx).await?;
     let pack = default_pack.to_owned();
     let webp = tokio::task::spawn_blocking(move || {
-        let raw = render_meme_webp(&media, top.as_deref(), bottom.as_deref())?;
+        let raw = render_meme_webp(&media, top.as_deref(), bottom.as_deref(), crop)?;
         Ok::<_, BotError>(inject_webp_exif(&raw, &pack, ""))
     })
     .await
@@ -1449,6 +1769,247 @@ pub async fn make_sticker_meme_and_send(
     );
     send_checked(msg_ctx, throttle, ban, &msg_ctx.info.source.chat, msg).await?;
     Ok(())
+}
+
+fn target_is_ptt(msg_ctx: &MessageContext) -> bool {
+    let candidate = msg_ctx
+        .message
+        .context_info()
+        .and_then(|ci| ci.quoted_message.as_option())
+        .unwrap_or(&msg_ctx.message);
+    candidate
+        .get_base_message()
+        .audio_message
+        .as_option()
+        .and_then(|a| a.ptt)
+        == Some(true)
+}
+
+pub async fn crop_media_and_send(
+    msg_ctx: &MessageContext,
+    throttle: &SendThrottle,
+    ban: &BanState,
+    raw_opts: &str,
+    default_pack: &str,
+) -> BotResult<()> {
+    let args = parse_crop_args(raw_opts);
+    let was_ptt = target_is_ptt(msg_ctx);
+    let media = download_target_media(msg_ctx).await?;
+    let in_ext = ext_from_mime(&media.mime, "bin").to_owned();
+    let chat_jid = &msg_ctx.info.source.chat;
+
+    if media.is_audio_like() {
+        if args.start_secs.is_none() && args.duration_secs.is_none() {
+            return Err(BotError::PluginExec(
+                "masukkan durasi atau rentang waktu untuk memotong audio (contoh: _.crop 0:30-1:00_ atau _.crop 30_, tambah _-vn_ untuk voice note)".to_owned(),
+            ));
+        }
+        let send_as_ptt = args.as_ptt || was_ptt;
+        let (in_own, mut out_own) = build_trim_io_args(args.start_secs, args.duration_secs, None);
+        if send_as_ptt {
+            out_own.extend([
+                "-vn".to_owned(),
+                "-c:a".to_owned(),
+                "libopus".to_owned(),
+                "-b:a".to_owned(),
+                "64k".to_owned(),
+                "-ac".to_owned(),
+                "1".to_owned(),
+                "-ar".to_owned(),
+                "48000".to_owned(),
+            ]);
+        } else {
+            out_own.extend([
+                "-vn".to_owned(),
+                "-c:a".to_owned(),
+                "libmp3lame".to_owned(),
+                "-b:a".to_owned(),
+                "128k".to_owned(),
+                "-ar".to_owned(),
+                "44100".to_owned(),
+                "-ac".to_owned(),
+                "2".to_owned(),
+            ]);
+        }
+        let out_ext = if send_as_ptt { "ogg" } else { "mp3" };
+        let cut_buf = tokio::task::spawn_blocking(move || {
+            let in_refs: Vec<&str> = in_own.iter().map(String::as_str).collect();
+            let out_refs: Vec<&str> = out_own.iter().map(String::as_str).collect();
+            run_ffmpeg_io(&media.bytes, &in_ext, out_ext, &in_refs, &out_refs)
+        })
+        .await
+        .map_err(|e| BotError::PluginExec(format!("worker crop audio gagal: {e}")))??;
+
+        let up = msg_ctx
+            .client
+            .upload(cut_buf, MediaType::Audio, UploadOptions::default())
+            .await
+            .map_err(|e| BotError::WhatsApp(format!("unggah audio crop gagal: {e}")))?;
+        let opts = AudioOptions::default()
+            .with_mimetype(if send_as_ptt {
+                "audio/ogg; codecs=opus"
+            } else {
+                "audio/mpeg"
+            })
+            .with_ptt(send_as_ptt)
+            .with_context_info(Box::new(msg_ctx.build_quote_context()));
+        send_checked(msg_ctx, throttle, ban, chat_jid, audio_message(up, opts)).await?;
+        return Ok(());
+    }
+
+    if media.kind == SourceKind::Sticker || (media.is_image_like() && args.as_sticker) {
+        let pack = default_pack.to_owned();
+        let start = args.start_secs;
+        let dur = args.duration_secs;
+        let (webp, is_anim) = tokio::task::spawn_blocking(move || {
+            let (w, anim) = encode_sticker_webp_opts(&media, true, start, dur)?;
+            Ok::<_, BotError>((inject_webp_exif(&w, &pack, ""), anim))
+        })
+        .await
+        .map_err(|e| BotError::PluginExec(format!("worker crop stiker gagal: {e}")))??;
+
+        let up = msg_ctx
+            .client
+            .upload(webp, MediaType::Sticker, UploadOptions::default())
+            .await
+            .map_err(|e| BotError::WhatsApp(format!("unggah stiker crop gagal: {e}")))?;
+        let msg = sticker_message_from_upload(
+            up,
+            is_anim,
+            Some(Box::new(msg_ctx.build_quote_context())),
+        );
+        send_checked(msg_ctx, throttle, ban, chat_jid, msg).await?;
+        return Ok(());
+    }
+
+    if media.is_image_like() && !media.is_video_like() {
+        let is_png = in_ext == "png" || media.mime.eq_ignore_ascii_case("image/png");
+        let out_ext = if is_png { "png" } else { "jpg" };
+        let out_mime = if is_png { "image/png" } else { "image/jpeg" };
+        let (cropped, orig_dims, new_dims) = tokio::task::spawn_blocking(move || {
+            let orig = probe_dimensions(&media.bytes, &in_ext);
+            let mut out_args = vec![
+                "-vf",
+                "crop='min(iw,ih)':'min(iw,ih)',setsar=1",
+                "-frames:v",
+                "1",
+            ];
+            if !is_png {
+                out_args.extend(["-q:v", "2"]);
+            }
+            let out_bytes = run_ffmpeg_convert(&media.bytes, &in_ext, out_ext, &out_args)?;
+            let next_d = probe_dimensions(&out_bytes, out_ext);
+            Ok::<_, BotError>((out_bytes, orig, next_d))
+        })
+        .await
+        .map_err(|e| BotError::PluginExec(format!("worker crop gambar gagal: {e}")))??;
+
+        let dim_line = match (orig_dims, new_dims) {
+            (Some((ow, oh)), Some((nw, nh))) => format!("\n> • *Dimensi:* {ow}x{oh} -> {nw}x{nh} (1:1)"),
+            (_, Some((nw, nh))) => format!("\n> • *Dimensi:* {nw}x{nh} (1:1)"),
+            _ => "\n> • *Rasio:* Kotak 1:1 (Tengah)".to_owned(),
+        };
+        let caption = format!(
+            "*CROP MEDIA SELESAI*\n> • *Tipe:* Gambar{dim_line}\n> • *Ukuran:* {}",
+            format_bytes(cropped.len() as u64)
+        );
+        let up = msg_ctx
+            .client
+            .upload(cropped, MediaType::Image, UploadOptions::default())
+            .await
+            .map_err(|e| BotError::WhatsApp(format!("unggah gambar crop gagal: {e}")))?;
+        let opts = ImageOptions::default()
+            .with_mimetype(out_mime)
+            .with_caption(caption)
+            .with_context_info(Box::new(msg_ctx.build_quote_context()));
+        send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
+        return Ok(());
+    }
+
+    if media.is_video_like() {
+        if args.as_sticker {
+            let pack = default_pack.to_owned();
+            let start = args.start_secs;
+            let dur = args.duration_secs;
+            let (webp, is_anim) = tokio::task::spawn_blocking(move || {
+                let (w, anim) = encode_sticker_webp_opts(&media, true, start, dur)?;
+                Ok::<_, BotError>((inject_webp_exif(&w, &pack, ""), anim))
+            })
+            .await
+            .map_err(|e| BotError::PluginExec(format!("worker crop stiker video gagal: {e}")))??;
+
+            let up = msg_ctx
+                .client
+                .upload(webp, MediaType::Sticker, UploadOptions::default())
+                .await
+                .map_err(|e| BotError::WhatsApp(format!("unggah stiker crop gagal: {e}")))?;
+            let msg = sticker_message_from_upload(
+                up,
+                is_anim,
+                Some(Box::new(msg_ctx.build_quote_context())),
+            );
+            send_checked(msg_ctx, throttle, ban, chat_jid, msg).await?;
+            return Ok(());
+        }
+
+        let as_gif = media.is_animated;
+        let (in_own, mut out_own) = build_trim_io_args(args.start_secs, args.duration_secs, None);
+        out_own.extend([
+            "-vf".to_owned(),
+            "crop='trunc(min(iw,ih)/2)*2':'trunc(min(iw,ih)/2)*2',setsar=1".to_owned(),
+            "-c:v".to_owned(),
+            "libx264".to_owned(),
+            "-pix_fmt".to_owned(),
+            "yuv420p".to_owned(),
+            "-preset".to_owned(),
+            "faster".to_owned(),
+        ]);
+        if as_gif {
+            out_own.push("-an".to_owned());
+        } else {
+            out_own.extend(["-c:a".to_owned(), "aac".to_owned(), "-b:a".to_owned(), "128k".to_owned()]);
+        }
+        out_own.extend(["-movflags".to_owned(), "+faststart".to_owned()]);
+
+        let cropped_vid = tokio::task::spawn_blocking(move || {
+            let in_refs: Vec<&str> = in_own.iter().map(String::as_str).collect();
+            let out_refs: Vec<&str> = out_own.iter().map(String::as_str).collect();
+            run_ffmpeg_io(&media.bytes, &in_ext, "mp4", &in_refs, &out_refs)
+        })
+        .await
+        .map_err(|e| BotError::PluginExec(format!("worker crop video gagal: {e}")))??;
+
+        let mut caption = format!(
+            "*CROP MEDIA SELESAI*\n> • *Tipe:* {}\n> • *Rasio:* Kotak 1:1 (Tengah)",
+            if as_gif { "GIF Animasi" } else { "Video" }
+        );
+        if args.is_range && let Some(s) = args.start_secs {
+            let end_label = args
+                .end_secs
+                .map(fmt_sec_short)
+                .unwrap_or_else(|| "akhir".to_owned());
+            caption.push_str(&format!("\n> • *Rentang:* {} - {}", fmt_sec_short(s), end_label));
+        } else if let Some(d) = args.duration_secs {
+            caption.push_str(&format!("\n> • *Durasi:* {}", fmt_sec_short(d)));
+        }
+
+        let up = msg_ctx
+            .client
+            .upload(cropped_vid, MediaType::Video, UploadOptions::default())
+            .await
+            .map_err(|e| BotError::WhatsApp(format!("unggah video crop gagal: {e}")))?;
+        let opts = VideoOptions::default()
+            .with_mimetype("video/mp4")
+            .with_gif_playback(as_gif)
+            .with_caption(caption)
+            .with_context_info(Box::new(msg_ctx.build_quote_context()));
+        send_checked(msg_ctx, throttle, ban, chat_jid, video_message(up, opts)).await?;
+        return Ok(());
+    }
+
+    Err(BotError::PluginExec(
+        "media harus berupa foto, stiker, video, atau audio".to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -1536,5 +2097,47 @@ mod tests {
         assert!(!text2.contains("PackKu"));
         assert!(text2.contains("Baru"));
         assert!(text2.contains("Lain"));
+    }
+
+    #[test]
+    fn parses_crop_args_and_sticker_opts_across_variants() {
+        let a1 = parse_crop_args("0:30-1:00 -s");
+        assert!(a1.as_sticker);
+        assert!(!a1.as_ptt);
+        assert_eq!(a1.start_secs, Some(30.0));
+        assert_eq!(a1.end_secs, Some(60.0));
+        assert_eq!(a1.duration_secs, Some(30.0));
+        assert!(a1.is_range);
+
+        let a2 = parse_crop_args("1:05- -vn");
+        assert!(a2.as_ptt);
+        assert_eq!(a2.start_secs, Some(65.0));
+        assert_eq!(a2.end_secs, None);
+        assert!(a2.is_range);
+
+        let a3 = parse_crop_args("15-5");
+        assert_eq!(a3.start_secs, Some(5.0));
+        assert_eq!(a3.end_secs, Some(15.0));
+        assert_eq!(a3.duration_secs, Some(10.0));
+
+        let s1 = parse_sticker_opts("-crop PackKu|AuthorKu", "Bot");
+        assert!(s1.crop);
+        assert!(s1.has_watermark);
+        assert_eq!(s1.pack, "PackKu");
+        assert_eq!(s1.author, "AuthorKu");
+
+        let s2 = parse_sticker_opts("crop 5-12", "Bot");
+        assert!(s2.crop);
+        assert_eq!(s2.start_secs, Some(5.0));
+        assert_eq!(s2.duration_secs, Some(7.0));
+        assert_eq!(s2.pack, "Bot");
+
+        let s3 = parse_sticker_opts("1:1", "Bot");
+        assert!(s3.crop);
+        assert_eq!(s3.start_secs, None);
+
+        let (qc_crop, qc_text) = extract_crop_flag("-crop Halo | Dunia");
+        assert!(qc_crop);
+        assert_eq!(qc_text, "Halo | Dunia");
     }
 }

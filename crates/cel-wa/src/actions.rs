@@ -416,6 +416,16 @@ impl BotActions for WaBotActions {
         ))
     }
 
+    fn crop_media(&self, opts: &str) -> BotResult<()> {
+        self.block_on(sticker::crop_media_and_send(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+            opts,
+            &self.cfg.bot_name,
+        ))
+    }
+
     fn make_sticker_audio(&self, args: &str) -> BotResult<Option<String>> {
         self.block_on(sticker::make_sticker_audio_and_send(
             &self.msg_ctx,
@@ -517,6 +527,10 @@ impl BotActions for WaBotActions {
         self.state.set_claude_watch_target(target)
     }
 
+    fn claude_watch_threads_status(&self) -> &'static str {
+        crate::threads_watch::status_label()
+    }
+
     fn claude_watch_x_status(&self) -> &'static str {
         crate::x_watch::status_label()
     }
@@ -539,6 +553,7 @@ impl BotActions for WaBotActions {
             Err(err) => format!("GAGAL · {err}"),
         };
 
+        let threads_mode = crate::threads_watch::status_label();
         let threads_line = format_hits(crate::threads_watch::fetch_recent_referrals());
         let x_line = if crate::x_watch::is_configured() {
             format_hits(crate::x_watch::fetch_recent_referrals(&self.cfg.data_dir))
@@ -555,7 +570,7 @@ impl BotActions for WaBotActions {
         format!(
             "> • *Status:* _{enabled}_ · *Seen:* {seen}\n\
              > • *Target:* _{target}_\n\
-             > • *Threads:* {threads_line}\n\
+             > • *Threads ({threads_mode}):* {threads_line}\n\
              > • *X:* {x_line}"
         )
     }

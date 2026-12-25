@@ -145,6 +145,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         .filter(|m| !m.owner_only || caller.is_owner)
         .count();
     let rfr_state = on_off(ctx.actions.claude_watch_enabled());
+    let rfr_threads = ctx.actions.claude_watch_threads_status();
     let rfr_x = ctx.actions.claude_watch_x_status();
 
     ctx.reply(format!(
@@ -161,7 +162,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
          > *AntiCall:* _{}_ | *AutoRead:* _{}_\n\
          > *TypoSuggest:* _{}_ | *NoPrefix:* _{}_\n\
          > *SpyRVO:* _{}_ | *Defender:* _{}_ ({} diblokir)\n\
-         > *RFR Watcher:* _{rfr_state}_ | *X:* _{rfr_x}_\n\n\
+         > *RFR Watcher:* _{rfr_state}_ | *Threads:* _{rfr_threads}_ | *X:* _{rfr_x}_\n\n\
          ♯ *Sesi Chat*\n\
          > *Pengirim:* {caller_disp}\n\
          > *Lokasi:* {}\n\

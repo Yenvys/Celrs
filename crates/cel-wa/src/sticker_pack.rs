@@ -7,7 +7,9 @@
 use crate::ban::BanState;
 use crate::downloader::media::{TempFile, ffmpeg_bin, send_checked};
 use crate::media_ops::{IncomingMedia, SourceKind, ext_from_mime};
-use crate::sticker::{encode_sticker_webp, inject_webp_exif, parse_watermark_split};
+use crate::sticker::{
+    encode_sticker_webp_opts, inject_webp_exif, parse_sticker_opts,
+};
 use crate::throttle::SendThrottle;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -272,12 +274,12 @@ async fn send_sticker_pack_from_messages(
     opts: &str,
     default_pack: &str,
 ) -> BotResult<()> {
-    let (pack, author) = parse_watermark_split(opts)
-        .unwrap_or_else(|| (default_pack.to_owned(), String::new()));
-    let crop = !opts.contains('|')
-        && opts
-            .split_whitespace()
-            .any(|w| matches!(w.trim_start_matches('-').to_ascii_lowercase().as_str(), "crop" | "fill"));
+    let parsed = parse_sticker_opts(opts, default_pack);
+    let pack = parsed.pack;
+    let author = parsed.author;
+    let crop = parsed.crop;
+    let start_secs = parsed.start_secs;
+    let duration_secs = parsed.duration_secs;
 
     let mut rendered: Vec<(Vec<u8>, bool)> = Vec::new();
     for (idx, msg) in messages.iter().take(MAX_PACK_STICKERS).enumerate() {
@@ -287,7 +289,7 @@ async fn send_sticker_pack_from_messages(
         let p = pack.clone();
         let a = author.clone();
         if let Ok(Ok((webp, is_anim))) = tokio::task::spawn_blocking(move || {
-            let (w, anim) = encode_sticker_webp(&media, crop)?;
+            let (w, anim) = encode_sticker_webp_opts(&media, crop, start_secs, duration_secs)?;
             Ok::<_, BotError>((inject_webp_exif(&w, &p, &a), anim))
         })
         .await

@@ -1,4 +1,4 @@
-//! Zero-API media conversion (local ffmpeg, Gotenberg PDF, Convertio, photo effects, Live Photo, tourl/totxt) and HD upscaling.
+//! Media conversion (local ffmpeg, Gotenberg PDF, Convertio, photo effects, Live Photo, tourl/totxt) and HD upscaling.
 
 use crate::ban::BanState;
 use crate::convertio;
@@ -162,7 +162,7 @@ impl IncomingMedia {
             .unwrap_or_default()
     }
 
-    fn is_image_like(&self) -> bool {
+    pub(crate) fn is_image_like(&self) -> bool {
         matches!(self.kind, SourceKind::Image | SourceKind::Sticker)
             || self.mime.starts_with("image/")
             || matches!(
@@ -171,13 +171,13 @@ impl IncomingMedia {
             )
     }
 
-    fn is_video_like(&self) -> bool {
+    pub(crate) fn is_video_like(&self) -> bool {
         self.kind == SourceKind::Video
             || self.mime.starts_with("video/")
             || matches!(self.ext().as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "gif")
     }
 
-    fn is_audio_like(&self) -> bool {
+    pub(crate) fn is_audio_like(&self) -> bool {
         self.kind == SourceKind::Audio
             || self.mime.starts_with("audio/")
             || matches!(self.ext().as_str(), "mp3" | "wav" | "ogg" | "opus" | "m4a" | "flac" | "aac")
@@ -314,11 +314,12 @@ pub async fn download_target_media(msg_ctx: &MessageContext) -> BotResult<Incomi
     ))
 }
 
-pub(crate) fn run_ffmpeg_convert(
+pub(crate) fn run_ffmpeg_io(
     input_bytes: &[u8],
     in_ext: &str,
     out_ext: &str,
-    extra_args: &[&str],
+    input_args: &[&str],
+    output_args: &[&str],
 ) -> BotResult<Vec<u8>> {
     let Some(ffmpeg) = ffmpeg_bin() else {
         return Err(BotError::PluginExec(
@@ -331,8 +332,10 @@ pub(crate) fn run_ffmpeg_convert(
 
     let in_str = in_tmp.0.to_string_lossy().into_owned();
     let out_str = out_tmp.0.to_string_lossy().into_owned();
-    let mut args = vec!["-hide_banner", "-loglevel", "error", "-i", &in_str];
-    args.extend_from_slice(extra_args);
+    let mut args = vec!["-hide_banner", "-loglevel", "error"];
+    args.extend_from_slice(input_args);
+    args.extend(["-i", &in_str]);
+    args.extend_from_slice(output_args);
     args.push(&out_str);
     args.push("-y");
 
@@ -346,6 +349,15 @@ pub(crate) fn run_ffmpeg_convert(
         return Err(BotError::PluginExec("hasil konversi kosong".to_owned()));
     }
     Ok(result)
+}
+
+pub(crate) fn run_ffmpeg_convert(
+    input_bytes: &[u8],
+    in_ext: &str,
+    out_ext: &str,
+    extra_args: &[&str],
+) -> BotResult<Vec<u8>> {
+    run_ffmpeg_io(input_bytes, in_ext, out_ext, &[], extra_args)
 }
 
 pub(crate) fn sticker_message_from_upload(

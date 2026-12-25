@@ -28,7 +28,8 @@ const MAINTENANCE_INTERVAL_SECS: u64 = 600;
 const CACHE_TTL_SECS: u64 = 2 * 3600;
 const WATCHDOG_INTERVAL_SECS: u64 = 300;
 const WATCHDOG_COOLDOWN_SECS: u64 = 1800;
-const CLAUDE_WATCH_INTERVAL_SECS: u64 = 60;
+const CLAUDE_WATCH_DEFAULT_INTERVAL_SECS: u64 = 90;
+const CLAUDE_WATCH_JITTER_MAX_SECS: u64 = 15;
 const CLAUDE_WATCH_MAX_AGE_SECS: i64 = 3600;
 pub const CLAUDE_WATCH_TARGET_JID: &str = "120363414081933691@g.us";
 const TC_RETENTION_SECS: i64 = 7 * 86_400;
@@ -295,6 +296,56 @@ pub(crate) fn format_age_short(taken_at: i64) -> String {
     }
 }
 
+pub(crate) fn claude_watch_interval_secs() -> u64 {
+    std::env::var("RFR_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(30, 3600))
+        .unwrap_or(CLAUDE_WATCH_DEFAULT_INTERVAL_SECS)
+}
+
+#[derive(Default)]
+struct SourceBackoff {
+    consecutive_fails: u32,
+    rate_limit_level: u32,
+    cooldown_until: Option<Instant>,
+}
+
+impl SourceBackoff {
+    fn is_cooling_down(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_fails = 0;
+        self.rate_limit_level = 0;
+        self.cooldown_until = None;
+    }
+
+    fn record_failure(&mut self, err_msg: &str, now: Instant) -> Option<u64> {
+        self.consecutive_fails += 1;
+        let mins = if threads_watch::is_rate_limit_message(err_msg) {
+            self.rate_limit_level = (self.rate_limit_level + 1).min(3);
+            match self.rate_limit_level {
+                1 => 15,
+                2 => 30,
+                _ => 60,
+            }
+        } else if self.consecutive_fails >= 3 {
+            let lvl = (self.consecutive_fails - 2).min(3);
+            match lvl {
+                1 => 5,
+                2 => 15,
+                _ => 30,
+            }
+        } else {
+            return None;
+        };
+        self.cooldown_until = Some(now + Duration::from_secs(mins * 60));
+        Some(mins)
+    }
+}
+
 fn spawn_claude_watcher(
     client: Arc<Client>,
     cfg: Arc<BotConfig>,
@@ -304,39 +355,26 @@ fn spawn_claude_watcher(
     wake: Arc<Notify>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let period = Duration::from_secs(CLAUDE_WATCH_INTERVAL_SECS);
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut threads_fails: u32 = 0;
-        let mut threads_skip: u32 = 0;
-        let mut x_fails: u32 = 0;
-        let mut x_skip: u32 = 0;
+        let mut threads_backoff = SourceBackoff::default();
+        let mut x_backoff = SourceBackoff::default();
 
         loop {
+            let wait_secs = claude_watch_interval_secs()
+                + u64::from(rand::random::<u8>()) % (CLAUDE_WATCH_JITTER_MAX_SECS + 1);
             tokio::select! {
-                _ = ticker.tick() => {}
+                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
                 _ = wake.notified() => {
-                    threads_skip = 0;
-                    x_skip = 0;
+                    threads_backoff.reset();
+                    x_backoff.reset();
                 }
             }
             if !state.claude_watch() || client.pn().is_none() {
                 continue;
             }
 
-            let try_threads = if threads_skip > 0 {
-                threads_skip -= 1;
-                false
-            } else {
-                true
-            };
-            let try_x = x_watch::is_configured()
-                && if x_skip > 0 {
-                    x_skip -= 1;
-                    false
-                } else {
-                    true
-                };
+            let now_inst = Instant::now();
+            let try_threads = !threads_backoff.is_cooling_down(now_inst);
+            let try_x = x_watch::is_configured() && !x_backoff.is_cooling_down(now_inst);
             if !try_threads && !try_x {
                 continue;
             }
@@ -345,33 +383,35 @@ fn spawn_claude_watcher(
             let res = tokio::task::spawn_blocking(move || {
                 let mut combined: Vec<(&'static str, threads_watch::ClaudeReferralHit)> =
                     Vec::new();
-                let mut threads_ok: Option<bool> = None;
-                let mut x_ok: Option<bool> = None;
+                let mut threads_outcome: Option<Result<(), String>> = None;
+                let mut x_outcome: Option<Result<(), String>> = None;
                 if try_threads {
                     match threads_watch::fetch_recent_referrals() {
                         Ok(items) => {
-                            threads_ok = Some(true);
+                            threads_outcome = Some(Ok(()));
                             for h in items {
                                 combined.push(("Threads", h));
                             }
                         }
                         Err(err) => {
-                            threads_ok = Some(false);
-                            tracing::warn!(error = %err, "rfr Threads scrape gagal");
+                            let msg = err.to_string();
+                            tracing::warn!(error = %msg, "rfr Threads scrape gagal");
+                            threads_outcome = Some(Err(msg));
                         }
                     }
                 }
                 if try_x {
                     match x_watch::fetch_recent_referrals(&data_dir) {
                         Ok(items) => {
-                            x_ok = Some(true);
+                            x_outcome = Some(Ok(()));
                             for h in items {
                                 combined.push(("X", h));
                             }
                         }
                         Err(err) => {
-                            x_ok = Some(false);
-                            tracing::warn!(error = %err, "rfr X (Lightpanda) scrape gagal");
+                            let msg = err.to_string();
+                            tracing::warn!(error = %msg, "rfr X (Lightpanda) scrape gagal");
+                            x_outcome = Some(Err(msg));
                         }
                     }
                 }
@@ -380,35 +420,40 @@ fn spawn_claude_watcher(
                 combined.sort_by(|a, b| b.1.taken_at.cmp(&a.1.taken_at));
                 let mut dedup_urls = std::collections::HashSet::new();
                 combined.retain(|(_, h)| dedup_urls.insert(h.referral_url.clone()));
-                (combined, threads_ok, x_ok)
+                (combined, threads_outcome, x_outcome)
             })
             .await;
 
-            let (hits, threads_ok, x_ok) = match res {
+            let (hits, threads_outcome, x_outcome) = match res {
                 Ok(h) => h,
                 Err(err) => {
                     tracing::warn!(error = %err, "claude_watch task gagal");
                     continue;
                 }
             };
-            match threads_ok {
-                Some(true) => threads_fails = 0,
-                Some(false) => {
-                    threads_fails += 1;
-                    if threads_fails >= 3 {
-                        threads_skip = 5;
-                        tracing::warn!("rfr Threads backoff 5 menit setelah {threads_fails} gagal beruntun");
+            let after_inst = Instant::now();
+            match threads_outcome {
+                Some(Ok(())) => threads_backoff.reset(),
+                Some(Err(err_msg)) => {
+                    if let Some(mins) = threads_backoff.record_failure(&err_msg, after_inst) {
+                        tracing::warn!(
+                            cooldown_mins = mins,
+                            rate_limited = threads_watch::is_rate_limit_message(&err_msg),
+                            "rfr Threads cooldown setelah gagal"
+                        );
                     }
                 }
                 None => {}
             }
-            match x_ok {
-                Some(true) => x_fails = 0,
-                Some(false) => {
-                    x_fails += 1;
-                    if x_fails >= 3 {
-                        x_skip = 5;
-                        tracing::warn!("rfr X backoff 5 menit setelah {x_fails} gagal beruntun");
+            match x_outcome {
+                Some(Ok(())) => x_backoff.reset(),
+                Some(Err(err_msg)) => {
+                    if let Some(mins) = x_backoff.record_failure(&err_msg, after_inst) {
+                        tracing::warn!(
+                            cooldown_mins = mins,
+                            rate_limited = threads_watch::is_rate_limit_message(&err_msg),
+                            "rfr X cooldown setelah gagal"
+                        );
                     }
                 }
                 None => {}
