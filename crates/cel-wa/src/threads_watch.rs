@@ -29,6 +29,8 @@ pub struct ClaudeReferralHit {
 #[derive(Clone)]
 struct CachedThreadsSession {
     lsd: String,
+    /// Required by GraphQL for logged-in sessions; `None` when anonymous.
+    fb_dtsg: Option<String>,
     doc_id: String,
     vars: Value,
     cookie_header: String,
@@ -238,6 +240,8 @@ fn refresh_direct_session(cookie_key: Option<&str>) -> BotResult<CachedThreadsSe
         BotError::Download("queryID/variables search Threads tidak ditemukan".to_owned())
     })?;
 
+    let fb_dtsg = cookie_key.and_then(|_| extract_dtsg_token(&page.body));
+
     vars["query"] = Value::String(SEARCH_QUERY.to_owned());
     vars["recent"] = Value::from(1);
 
@@ -246,6 +250,7 @@ fn refresh_direct_session(cookie_key: Option<&str>) -> BotResult<CachedThreadsSe
 
     Ok(CachedThreadsSession {
         lsd,
+        fb_dtsg,
         doc_id,
         vars,
         cookie_header,
@@ -275,17 +280,18 @@ fn execute_graphql_search(session: &CachedThreadsSession) -> BotResult<Vec<Claud
         headers.push(("Cookie", session.cookie_header.as_str()));
     }
 
-    let gql = post_form(
-        GRAPHQL_URL,
-        &[
-            ("lsd", session.lsd.as_str()),
-            ("doc_id", session.doc_id.as_str()),
-            ("variables", vars_json.as_str()),
-            ("fb_api_caller_class", "RelayModern"),
-            ("fb_api_req_friendly_name", "BarcelonaSearchResultsWWWQuery"),
-        ],
-        &headers,
-    )?;
+    let mut form = vec![
+        ("lsd", session.lsd.as_str()),
+        ("doc_id", session.doc_id.as_str()),
+        ("variables", vars_json.as_str()),
+        ("fb_api_caller_class", "RelayModern"),
+        ("fb_api_req_friendly_name", "BarcelonaSearchResultsWWWQuery"),
+    ];
+    if let Some(token) = session.fb_dtsg.as_deref() {
+        form.push(("fb_dtsg", token));
+    }
+
+    let gql = post_form(GRAPHQL_URL, &form, &headers)?;
     if gql.status >= 400 {
         return Err(BotError::Download(format!(
             "GraphQL search Threads HTTP {}",
@@ -308,8 +314,17 @@ fn execute_graphql_search(session: &CachedThreadsSession) -> BotResult<Vec<Claud
 }
 
 fn extract_lsd_token(html: &str) -> Option<String> {
-    let idx = html.find("\"LSD\",[],{\"token\":\"")?;
-    let rest = &html[idx + "\"LSD\",[],{\"token\":\"".len()..];
+    extract_module_token(html, "\"LSD\",[],{\"token\":\"")
+}
+
+fn extract_dtsg_token(html: &str) -> Option<String> {
+    extract_module_token(html, "\"DTSGInitialData\",[],{\"token\":\"")
+        .or_else(|| extract_module_token(html, "\"DTSGInitData\",[],{\"token\":\""))
+}
+
+fn extract_module_token(html: &str, marker: &str) -> Option<String> {
+    let idx = html.find(marker)?;
+    let rest = &html[idx + marker.len()..];
     let end = rest.find('"')?;
     let tok = &rest[..end];
     (!tok.is_empty()).then(|| tok.to_owned())
@@ -336,6 +351,13 @@ fn extract_search_query_params(html: &str) -> Option<(String, Value)> {
 }
 
 pub fn parse_threads_search_json(raw_json: &str) -> BotResult<Vec<ClaudeReferralHit>> {
+    let raw_json = raw_json.trim_start();
+    let raw_json = raw_json.strip_prefix("for (;;);").unwrap_or(raw_json);
+    if raw_json.starts_with('<') {
+        return Err(BotError::Download(
+            "Threads membalas halaman HTML, bukan JSON (cookie/fb_dtsg ditolak?)".to_owned(),
+        ));
+    }
     let root: Value = serde_json::from_str(raw_json).map_err(|e| {
         BotError::Download(format!("respons GraphQL Threads bukan JSON valid: {e}"))
     })?;
