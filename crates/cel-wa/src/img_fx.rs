@@ -1,6 +1,6 @@
 //! Pure-Rust & local-ffmpeg image effects, presets, target-size compression, grid/collage, ASCII, palette, and LSB steganography.
 
-use crate::downloader::media::{TempFile, ffmpeg_bin, find_binary};
+use crate::downloader::media::{TOOL_TIMEOUT, TempFile, ffmpeg_bin, find_binary, run_cli_timeout};
 use crate::media_ops::run_ffmpeg_convert;
 use cel_plugin_api::{BotError, BotResult};
 use std::process::Command;
@@ -257,20 +257,23 @@ pub fn probe_dimensions(input_bytes: &[u8], in_ext: &str) -> Option<(u32, u32)> 
     let ffprobe = ffprobe_bin()?;
     let tmp = TempFile::new("probe", in_ext);
     std::fs::write(&tmp.0, input_bytes).ok()?;
-    let out = Command::new(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "csv=s=x:p=0",
-        ])
-        .arg(&tmp.0)
-        .output()
-        .ok()?;
+    let out = run_cli_timeout(
+        Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=s=x:p=0",
+            ])
+            .arg(&tmp.0),
+        TOOL_TIMEOUT,
+        "ffprobe",
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -363,10 +366,9 @@ pub fn collage_images(images: &[(Vec<u8>, String)]) -> BotResult<Vec<u8>> {
         layout.join("|")
     ));
 
-    let out = cmd
-        .args(["-filter_complex", &filter, "-map", "[out]", "-frames:v", "1", "-q:v", "2"])
-        .arg(&out_tmp.0)
-        .output()?;
+    cmd.args(["-filter_complex", &filter, "-map", "[out]", "-frames:v", "1", "-q:v", "2"])
+        .arg(&out_tmp.0);
+    let out = run_cli_timeout(&mut cmd, TOOL_TIMEOUT, "ffmpeg")?;
     if !out.status.success() {
         return Err(BotError::PluginExec(format!(
             "ffmpeg collage gagal: {}",
@@ -382,11 +384,14 @@ fn decode_raw_video(input_bytes: &[u8], in_ext: &str, vf: &str, pix_fmt: &str) -
     };
     let in_tmp = TempFile::new("raw_in", in_ext);
     std::fs::write(&in_tmp.0, input_bytes)?;
-    let out = Command::new(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&in_tmp.0)
-        .args(["-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
-        .output()?;
+    let out = run_cli_timeout(
+        Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&in_tmp.0)
+            .args(["-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"]),
+        TOOL_TIMEOUT,
+        "ffmpeg",
+    )?;
     if !out.status.success() || out.stdout.is_empty() {
         return Err(BotError::PluginExec(format!(
             "decode raw piksel gagal: {}",
@@ -474,13 +479,16 @@ fn encode_raw_rgb_png(rgb: &[u8], width: u32, height: u32) -> BotResult<Vec<u8>>
     let out_tmp = TempFile::new("rgb_out", "png");
     std::fs::write(&in_tmp.0, rgb)?;
     let size = format!("{width}x{height}");
-    let out = Command::new(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-i"])
-        .arg(&in_tmp.0)
-        .args(["-frames:v", "1", "-c:v", "png"])
-        .arg(&out_tmp.0)
-        .arg("-y")
-        .output()?;
+    let out = run_cli_timeout(
+        Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-i"])
+            .arg(&in_tmp.0)
+            .args(["-frames:v", "1", "-c:v", "png"])
+            .arg(&out_tmp.0)
+            .arg("-y"),
+        TOOL_TIMEOUT,
+        "ffmpeg",
+    )?;
     if !out.status.success() {
         return Err(BotError::PluginExec(format!(
             "encode PNG gagal: {}",

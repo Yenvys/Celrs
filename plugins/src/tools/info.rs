@@ -35,9 +35,6 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         if meta.admin_only {
             flags.push("Admin grup");
         }
-        if meta.bot_admin_only {
-            flags.push("Bot admin");
-        }
         let access = if flags.is_empty() {
             "Umum".to_owned()
         } else {
@@ -151,7 +148,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
     ctx.reply(format!(
         "♯ *INFO BOT — {}*\n\
          > *Versi:* v{} | *Platform:* {}/{}\n\
-         > *Mode:* _{}_ | *Prefix:* _{}_ | *Lang:* _{}_\n\
+         > *Mode:* _{}_ | *Prefix:* _{}_\n\
          > *Runtime:* {} | *Total:* {visible_cmds} Commands\n\n\
          ♯ *Sistem & Memori*\n\
          > *RAM Bot:* {}\n\
@@ -173,7 +170,6 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         stats.arch,
         ctx.actions.current_mode(),
         prefix_disp,
-        rt.lang,
         super::format_uptime(ctx.actions.uptime_secs()),
         bot_ram,
         host_ram,

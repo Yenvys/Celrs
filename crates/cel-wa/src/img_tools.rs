@@ -1,10 +1,9 @@
 //! On-demand local CLI wrappers for OCR, PDF images, and special image formats.
 
 use crate::ban::BanState;
-use crate::downloader::media::{MediaItem, ResolvedDownload, TempFile, deliver_download, ffmpeg_bin, find_binary, send_checked};
+use crate::downloader::media::{MediaItem, ResolvedDownload, TOOL_TIMEOUT, TempFile, deliver_download, ffmpeg_bin, find_binary, run_cli_timeout, send_checked};
 use crate::media_ops::{download_target_media, run_ffmpeg_convert};
 use crate::throttle::SendThrottle;
-use cel_core::run_command_with_timeout;
 use cel_plugin_api::{BotError, BotResult};
 use std::path::PathBuf;
 use std::process::Command;
@@ -31,22 +30,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn run_cli_timeout(cmd: Command, timeout: Duration, label: &str) -> BotResult<std::process::Output> {
-    let (stdout, stderr, status, timed_out) =
-        run_command_with_timeout(cmd, timeout).map_err(|e| BotError::PluginExec(format!("{label} gagal: {e}")))?;
-    if timed_out {
-        return Err(BotError::PluginExec(format!("{label} timeout ({}s)", timeout.as_secs())));
-    }
-    let Some(st) = status else {
-        return Err(BotError::PluginExec(format!("{label} berhenti tanpa status")));
-    };
-    Ok(std::process::Output {
-        status: st,
-        stdout,
-        stderr,
-    })
-}
-
 pub fn run_ocr(input_bytes: &[u8], in_ext: &str) -> BotResult<String> {
     let Some(tesseract) = find_binary("tesseract", "TESSERACT_PATH") else {
         return Err(missing_bin_err("tesseract", "tesseract-ocr tesseract-ocr-ind"));
@@ -57,7 +40,7 @@ pub fn run_ocr(input_bytes: &[u8], in_ext: &str) -> BotResult<String> {
     for langs in ["ind+eng", "eng"] {
         let mut cmd = Command::new(&tesseract);
         cmd.arg(&in_tmp.0).args(["stdout", "-l", langs, "--oem", "1"]);
-        let out = run_cli_timeout(cmd, Duration::from_secs(45), "tesseract")?;
+        let out = run_cli_timeout(&mut cmd, Duration::from_secs(45), "tesseract")?;
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if !txt.is_empty() {
@@ -99,7 +82,7 @@ pub fn pdf_to_images(input_bytes: &[u8], extract_embedded: bool) -> BotResult<Ve
             .arg(&in_tmp.0)
             .arg(&prefix);
     }
-    let status = run_cli_timeout(cmd, Duration::from_secs(60), tool);
+    let status = run_cli_timeout(&mut cmd, Duration::from_secs(60), tool);
 
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&out_dir.0)
         .ok()
@@ -178,11 +161,14 @@ pub fn convert_special_format(
                 let in_tmp = TempFile::new("heic_in", in_ext);
                 let out_tmp = TempFile::new("heic_out", out_ext);
                 std::fs::write(&in_tmp.0, input_bytes)?;
-                if Command::new(hc)
-                    .arg(&in_tmp.0)
-                    .arg(&out_tmp.0)
-                    .output()
-                    .is_ok_and(|o| o.status.success())
+                if run_cli_timeout(
+                    Command::new(hc)
+                        .arg(&in_tmp.0)
+                        .arg(&out_tmp.0),
+                    TOOL_TIMEOUT,
+                    "heif-convert",
+                )
+                .is_ok_and(|o| o.status.success())
                     && let Ok(b) = std::fs::read(&out_tmp.0)
                     && !b.is_empty()
                 {
@@ -204,12 +190,15 @@ pub fn convert_special_format(
             let out_tmp = TempFile::new("svg_out", "png");
             std::fs::write(&in_tmp.0, input_bytes)?;
             if let Some(rsvg) = find_binary("rsvg-convert", "RSVG_CONVERT_PATH")
-                && Command::new(rsvg)
-                    .args(["-w", "1024", "-o"])
-                    .arg(&out_tmp.0)
-                    .arg(&in_tmp.0)
-                    .output()
-                    .is_ok_and(|o| o.status.success())
+                && run_cli_timeout(
+                    Command::new(rsvg)
+                        .args(["-w", "1024", "-o"])
+                        .arg(&out_tmp.0)
+                        .arg(&in_tmp.0),
+                    TOOL_TIMEOUT,
+                    "rsvg-convert",
+                )
+                .is_ok_and(|o| o.status.success())
                 && let Ok(b) = std::fs::read(&out_tmp.0)
                 && !b.is_empty()
             {
@@ -245,10 +234,13 @@ fn run_magick_convert(
     } else {
         in_tmp.0.to_string_lossy().into_owned()
     };
-    let out = Command::new(magick)
-        .arg(&in_arg)
-        .arg(&out_tmp.0)
-        .output()?;
+    let out = run_cli_timeout(
+        Command::new(magick)
+            .arg(&in_arg)
+            .arg(&out_tmp.0),
+        TOOL_TIMEOUT,
+        "imagemagick",
+    )?;
     if !out.status.success() {
         return Err(BotError::PluginExec(format!(
             "imagemagick gagal: {}",

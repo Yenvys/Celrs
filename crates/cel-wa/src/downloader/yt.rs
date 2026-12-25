@@ -2,8 +2,8 @@
 
 use super::http::{MAX_MEDIA_BYTES, get_bytes, post_json};
 use super::media::{
-    MediaItem, ResolvedDownload, deliver_download, ensure_mp4_faststart, extract_mp3_from_bytes,
-    find_binary, mux_video_audio_mp4,
+    MediaItem, ResolvedDownload, TOOL_TIMEOUT, deliver_download, ensure_mp4_faststart,
+    extract_mp3_from_bytes, find_binary, mux_video_audio_mp4, run_cli_timeout,
 };
 use super::omdown;
 use crate::ban::BanState;
@@ -306,9 +306,6 @@ pub fn parse_selection(
 }
 
 fn reply_allowed(incoming: &IncomingMessage, state: &RuntimeState) -> bool {
-    if state.is_plugin_disabled("dl") {
-        return false;
-    }
     match state.mode() {
         BotMode::Public => true,
         BotMode::SelfOnly => incoming.caller.is_owner,
@@ -466,35 +463,45 @@ fn resolve_via_ytdlp(bin: &str, watch_url: &str, format: YoutubeFormat) -> BotRe
     let out_str = out_path.to_string_lossy().into_owned();
 
     let status = match format {
-        YoutubeFormat::Mp3 => Command::new(bin)
-            .args([
-                "-x",
-                "--audio-format",
-                "mp3",
-                "--audio-quality",
-                "0",
-                "--no-playlist",
-                "--max-filesize",
-                "80M",
-                "-o",
-                &out_str,
-                watch_url,
-            ])
-            .output()?,
-        YoutubeFormat::Mp4 => Command::new(bin)
-            .args([
-                "-f",
-                "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b[height<=720]",
-                "--merge-output-format",
-                "mp4",
-                "--no-playlist",
-                "--max-filesize",
-                "80M",
-                "-o",
-                &out_str,
-                watch_url,
-            ])
-            .output()?,
+        YoutubeFormat::Mp3 => run_cli_timeout(
+            Command::new(bin)
+                .args([
+                    "-x",
+                    "--audio-format",
+                    "mp3",
+                    "--audio-quality",
+                    "0",
+                    "--no-playlist",
+                    "--match-filter",
+                    "!is_live",
+                    "--max-filesize",
+                    "80M",
+                    "-o",
+                    &out_str,
+                    watch_url,
+                ]),
+            TOOL_TIMEOUT,
+            "yt-dlp",
+        )?,
+        YoutubeFormat::Mp4 => run_cli_timeout(
+            Command::new(bin)
+                .args([
+                    "-f",
+                    "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b[height<=720]",
+                    "--merge-output-format",
+                    "mp4",
+                    "--no-playlist",
+                    "--match-filter",
+                    "!is_live",
+                    "--max-filesize",
+                    "80M",
+                    "-o",
+                    &out_str,
+                    watch_url,
+                ]),
+            TOOL_TIMEOUT,
+            "yt-dlp",
+        )?,
     };
 
     if !status.status.success() || !out_path.exists() {

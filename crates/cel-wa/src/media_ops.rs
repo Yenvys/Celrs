@@ -6,7 +6,10 @@ use crate::downloader::http::{
     MAX_MEDIA_BYTES, MultipartValue, extract_attr, extract_json_object_after, get_text,
     post_multipart,
 };
-use crate::downloader::media::{TempFile, extract_mp3_from_bytes, ffmpeg_bin, send_checked};
+use crate::downloader::media::{
+    MediaItem, TOOL_TIMEOUT, TempFile, extract_mp3_from_bytes, ffmpeg_bin, run_cli_timeout,
+    send_checked, upload_and_build_media,
+};
 use crate::throttle::SendThrottle;
 use cel_plugin_api::{BotError, BotResult};
 use serde_json::Value;
@@ -297,8 +300,8 @@ pub async fn download_target_media(msg_ctx: &MessageContext) -> BotResult<Incomi
         let ext = ext_from_mime(&mime, "bin");
         let filename = doc
             .file_name
-            .clone()
-            .filter(|s| !s.is_empty())
+            .as_deref()
+            .and_then(base_file_name)
             .unwrap_or_else(|| format!("document.{ext}"));
         return Ok(IncomingMedia {
             bytes,
@@ -312,6 +315,12 @@ pub async fn download_target_media(msg_ctx: &MessageContext) -> BotResult<Incomi
     Err(BotError::PluginExec(
         "kirim atau reply gambar, stiker, video, audio, atau dokumen terlebih dahulu".to_owned(),
     ))
+}
+
+/// The sender picks a document's name, so `../../.env` must not reach a file path.
+fn base_file_name(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['/', '\\']).next()?.trim();
+    (!matches!(last, "" | "." | "..")).then(|| last.to_owned())
 }
 
 pub(crate) fn run_ffmpeg_io(
@@ -339,7 +348,7 @@ pub(crate) fn run_ffmpeg_io(
     args.push(&out_str);
     args.push("-y");
 
-    let out = Command::new(ffmpeg).args(&args).output()?;
+    let out = run_cli_timeout(Command::new(ffmpeg).args(&args), TOOL_TIMEOUT, "ffmpeg")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(BotError::PluginExec(format!("ffmpeg gagal: {}", err.trim())));
@@ -414,6 +423,47 @@ pub(crate) async fn send_doc(
         document_message(up, opts),
     )
     .await?;
+    Ok(())
+}
+
+/// Uploads a photo or video (told apart by `mime`) and sends it as a reply.
+async fn send_media(
+    msg_ctx: &MessageContext,
+    throttle: &SendThrottle,
+    ban: &BanState,
+    bytes: Vec<u8>,
+    mime: &str,
+    caption: Option<&str>,
+) -> BotResult<()> {
+    let item = MediaItem {
+        bytes,
+        is_video: mime.starts_with("video/"),
+        mime: Some(mime.to_owned()),
+    };
+    let quote = Some(Box::new(msg_ctx.build_quote_context()));
+    let msg = upload_and_build_media(&msg_ctx.client, item, caption, quote).await?;
+    send_checked(msg_ctx, throttle, ban, &msg_ctx.info.source.chat, msg).await?;
+    Ok(())
+}
+
+async fn send_audio(
+    msg_ctx: &MessageContext,
+    throttle: &SendThrottle,
+    ban: &BanState,
+    bytes: Vec<u8>,
+    mime: &str,
+    ptt: bool,
+) -> BotResult<()> {
+    let up = msg_ctx
+        .client
+        .upload(bytes, MediaType::Audio, UploadOptions::default())
+        .await
+        .map_err(|e| BotError::WhatsApp(format!("unggah audio gagal: {e}")))?;
+    let opts = AudioOptions::default()
+        .with_mimetype(mime)
+        .with_ptt(ptt)
+        .with_context_info(Box::new(msg_ctx.build_quote_context()));
+    send_checked(msg_ctx, throttle, ban, &msg_ctx.info.source.chat, audio_message(up, opts)).await?;
     Ok(())
 }
 
@@ -641,17 +691,7 @@ pub async fn convert_and_send(
         if req.as_doc {
             return send_doc(msg_ctx, throttle, ban, out, "collage.jpg", "image/jpeg", Some(&cap)).await;
         }
-        let up = msg_ctx
-            .client
-            .upload(out, MediaType::Image, UploadOptions::default())
-            .await
-            .map_err(|e| BotError::WhatsApp(format!("unggah collage gagal: {e}")))?;
-        let opts = ImageOptions::default()
-            .with_mimetype("image/jpeg")
-            .with_caption(cap)
-            .with_context_info(Box::new(msg_ctx.build_quote_context()));
-        send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
-        return Ok(());
+        return send_media(msg_ctx, throttle, ban, out, "image/jpeg", Some(&cap)).await;
     }
 
     // URL -> PDF (.topdf https://example.com)
@@ -749,17 +789,7 @@ pub async fn convert_and_send(
             )
             .await;
         }
-        let up = msg_ctx
-            .client
-            .upload(bytes, MediaType::Image, UploadOptions::default())
-            .await
-            .map_err(|e| BotError::WhatsApp(format!("unggah hasil efek gagal: {e}")))?;
-        let opts = ImageOptions::default()
-            .with_mimetype(mime)
-            .with_caption(caption)
-            .with_context_info(Box::new(msg_ctx.build_quote_context()));
-        send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
-        return Ok(());
+        return send_media(msg_ctx, throttle, ban, bytes, mime, Some(&caption)).await;
     }
 
     // Photo Effects (-blur, -pixel, -8bit, -sketsa, -gray, -invert, -mirror, -rotate)
@@ -788,17 +818,7 @@ pub async fn convert_and_send(
             )
             .await;
         }
-        let up = msg_ctx
-            .client
-            .upload(bytes, MediaType::Image, UploadOptions::default())
-            .await
-            .map_err(|e| BotError::WhatsApp(format!("unggah hasil efek gagal: {e}")))?;
-        let opts = ImageOptions::default()
-            .with_mimetype("image/jpeg")
-            .with_caption(caption)
-            .with_context_info(Box::new(msg_ctx.build_quote_context()));
-        send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
-        return Ok(());
+        return send_media(msg_ctx, throttle, ban, bytes, "image/jpeg", Some(&caption)).await;
     }
 
     let is_img = media.is_image_like();
@@ -838,17 +858,7 @@ pub async fn convert_and_send(
                 .map_err(|e| BotError::PluginExec(format!("worker kompres video gagal: {e}")))??;
                 let new_kb = (bytes.len() as f64) / 1024.0;
                 let cap = format!("♯ *KOMPRES VIDEO*\n> *Ukuran:* {orig_kb:.1} KB ➔ {new_kb:.1} KB");
-                let up = msg_ctx
-                    .client
-                    .upload(bytes, MediaType::Video, UploadOptions::default())
-                    .await
-                    .map_err(|e| BotError::WhatsApp(format!("unggah video gagal: {e}")))?;
-                let opts = VideoOptions::default()
-                    .with_mimetype("video/mp4")
-                    .with_caption(cap)
-                    .with_context_info(Box::new(msg_ctx.build_quote_context()));
-                send_checked(msg_ctx, throttle, ban, chat_jid, video_message(up, opts)).await?;
-                Ok(())
+                send_media(msg_ctx, throttle, ban, bytes, "video/mp4", Some(&cap)).await
             } else {
                 let target_opt = crate::img_fx::parse_target_bytes(&req.tail_args);
                 let (bytes, cap) = if let Some(target_b) = target_opt {
@@ -876,17 +886,7 @@ pub async fn convert_and_send(
                 if req.as_doc {
                     return send_doc(msg_ctx, throttle, ban, bytes, "compressed.jpg", "image/jpeg", Some(&cap)).await;
                 }
-                let up = msg_ctx
-                    .client
-                    .upload(bytes, MediaType::Image, UploadOptions::default())
-                    .await
-                    .map_err(|e| BotError::WhatsApp(format!("unggah foto gagal: {e}")))?;
-                let opts = ImageOptions::default()
-                    .with_mimetype("image/jpeg")
-                    .with_caption(cap)
-                    .with_context_info(Box::new(msg_ctx.build_quote_context()));
-                send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
-                Ok(())
+                send_media(msg_ctx, throttle, ban, bytes, "image/jpeg", Some(&cap)).await
             }
         }
         "mute" if is_vid => {
@@ -900,17 +900,7 @@ pub async fn convert_and_send(
             })
             .await
             .map_err(|e| BotError::PluginExec(format!("worker mute gagal: {e}")))??;
-            let up = msg_ctx
-                .client
-                .upload(bytes, MediaType::Video, UploadOptions::default())
-                .await
-                .map_err(|e| BotError::WhatsApp(format!("unggah video mute gagal: {e}")))?;
-            let opts = VideoOptions::default()
-                .with_mimetype("video/mp4")
-                .with_caption("♯ *AUDIO DIHAPUS (MUTE)*")
-                .with_context_info(Box::new(msg_ctx.build_quote_context()));
-            send_checked(msg_ctx, throttle, ban, chat_jid, video_message(up, opts)).await?;
-            Ok(())
+            send_media(msg_ctx, throttle, ban, bytes, "video/mp4", Some("♯ *AUDIO DIHAPUS (MUTE)*")).await
         }
         "trim" if is_vid || is_aud => {
             let parts: Vec<String> = req
@@ -939,15 +929,7 @@ pub async fn convert_and_send(
                 })
                 .await
                 .map_err(|e| BotError::PluginExec(format!("worker trim video gagal: {e}")))??;
-                let up = msg_ctx
-                    .client
-                    .upload(bytes, MediaType::Video, UploadOptions::default())
-                    .await
-                    .map_err(|e| BotError::WhatsApp(format!("unggah video trim gagal: {e}")))?;
-                let opts = VideoOptions::default()
-                    .with_mimetype("video/mp4")
-                    .with_context_info(Box::new(msg_ctx.build_quote_context()));
-                send_checked(msg_ctx, throttle, ban, chat_jid, video_message(up, opts)).await?;
+                send_media(msg_ctx, throttle, ban, bytes, "video/mp4", None).await?;
             } else {
                 let bytes = tokio::task::spawn_blocking(move || {
                     let mut extra = vec!["-ss", start.as_str()];
@@ -959,16 +941,7 @@ pub async fn convert_and_send(
                 })
                 .await
                 .map_err(|e| BotError::PluginExec(format!("worker trim audio gagal: {e}")))??;
-                let up = msg_ctx
-                    .client
-                    .upload(bytes, MediaType::Audio, UploadOptions::default())
-                    .await
-                    .map_err(|e| BotError::WhatsApp(format!("unggah audio trim gagal: {e}")))?;
-                let opts = AudioOptions::default()
-                    .with_mimetype("audio/mpeg")
-                    .with_ptt(false)
-                    .with_context_info(Box::new(msg_ctx.build_quote_context()));
-                send_checked(msg_ctx, throttle, ban, chat_jid, audio_message(up, opts)).await?;
+                send_audio(msg_ctx, throttle, ban, bytes, "audio/mpeg", false).await?;
             }
             Ok(())
         }
@@ -1004,15 +977,7 @@ pub async fn convert_and_send(
                 })
                 .await
                 .map_err(|e| BotError::PluginExec(format!("worker reverse gagal: {e}")))??;
-                let up = msg_ctx
-                    .client
-                    .upload(bytes, MediaType::Video, UploadOptions::default())
-                    .await
-                    .map_err(|e| BotError::WhatsApp(format!("unggah video gagal: {e}")))?;
-                let opts = VideoOptions::default()
-                    .with_mimetype("video/mp4")
-                    .with_context_info(Box::new(msg_ctx.build_quote_context()));
-                send_checked(msg_ctx, throttle, ban, chat_jid, video_message(up, opts)).await?;
+                send_media(msg_ctx, throttle, ban, bytes, "video/mp4", None).await?;
             } else {
                 let bytes = tokio::task::spawn_blocking(move || {
                     run_ffmpeg_convert(
@@ -1024,16 +989,7 @@ pub async fn convert_and_send(
                 })
                 .await
                 .map_err(|e| BotError::PluginExec(format!("worker efek audio gagal: {e}")))??;
-                let up = msg_ctx
-                    .client
-                    .upload(bytes, MediaType::Audio, UploadOptions::default())
-                    .await
-                    .map_err(|e| BotError::WhatsApp(format!("unggah audio gagal: {e}")))?;
-                let opts = AudioOptions::default()
-                    .with_mimetype("audio/mpeg")
-                    .with_ptt(false)
-                    .with_context_info(Box::new(msg_ctx.build_quote_context()));
-                send_checked(msg_ctx, throttle, ban, chat_jid, audio_message(up, opts)).await?;
+                send_audio(msg_ctx, throttle, ban, bytes, "audio/mpeg", false).await?;
             }
             Ok(())
         }
@@ -1056,9 +1012,18 @@ pub async fn convert_and_send(
             Ok(())
         }
         "txt" => {
+            if media.bytes.contains(&0) {
+                return Err(BotError::PluginExec("file ini bukan teks (biner)".to_owned()));
+            }
             let txt = String::from_utf8_lossy(&media.bytes);
             let out = format!("♯ *ISI DOKUMEN ({})*\n\n{}", media.filename, txt.trim());
-            for chunk in out.chars().collect::<Vec<_>>().chunks(3900) {
+            let chars: Vec<char> = out.chars().collect();
+            if chars.len() > 3900 * 5 {
+                let name = std::path::Path::new(&media.filename).with_extension("txt");
+                let text = txt.into_owned().into_bytes();
+                return send_doc(msg_ctx, throttle, ban, text, &name.to_string_lossy(), "text/plain", None).await;
+            }
+            for chunk in chars.chunks(3900) {
                 let s: String = chunk.iter().collect();
                 send_checked(
                     msg_ctx,
@@ -1181,17 +1146,7 @@ pub async fn convert_and_send(
             if req.as_doc {
                 return send_doc(msg_ctx, throttle, ban, bytes, "resized.jpg", "image/jpeg", Some(&cap)).await;
             }
-            let up = msg_ctx
-                .client
-                .upload(bytes, MediaType::Image, UploadOptions::default())
-                .await
-                .map_err(|e| BotError::WhatsApp(format!("unggah resize gagal: {e}")))?;
-            let opts = ImageOptions::default()
-                .with_mimetype("image/jpeg")
-                .with_caption(cap)
-                .with_context_info(Box::new(msg_ctx.build_quote_context()));
-            send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
-            Ok(())
+            send_media(msg_ctx, throttle, ban, bytes, "image/jpeg", Some(&cap)).await
         }
         "split" if is_img => {
             let (cols, rows) = crate::img_fx::parse_grid_spec(&req.tail_args, (3, 3));
@@ -1241,17 +1196,7 @@ pub async fn convert_and_send(
                 .map(|c| format!("_#{:02X}{:02X}{:02X}_ (rgb {},{},{})", c[0], c[1], c[2], c[0], c[1], c[2]))
                 .collect();
             let cap = format!("♯ *COLOR PALETTE*\n{}", hex_list.iter().map(|l| format!("> • {l}")).collect::<Vec<_>>().join("\n"));
-            let up = msg_ctx
-                .client
-                .upload(png, MediaType::Image, UploadOptions::default())
-                .await
-                .map_err(|e| BotError::WhatsApp(format!("unggah palette gagal: {e}")))?;
-            let opts = ImageOptions::default()
-                .with_mimetype("image/png")
-                .with_caption(cap)
-                .with_context_info(Box::new(msg_ctx.build_quote_context()));
-            send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
-            Ok(())
+            send_media(msg_ctx, throttle, ban, png, "image/png", Some(&cap)).await
         }
         "stego" if is_img => {
             let mut parts = req.tail_args.splitn(2, char::is_whitespace);
@@ -1366,17 +1311,7 @@ pub async fn convert_and_send(
                 )
                 .await;
             }
-            let up = msg_ctx
-                .client
-                .upload(bytes, MediaType::Image, UploadOptions::default())
-                .await
-                .map_err(|e| BotError::WhatsApp(format!("unggah gambar gagal: {e}")))?;
-            let mut opts = ImageOptions::default().with_mimetype(mime);
-            if let Some(ci) = quote_ctx {
-                opts = opts.with_context_info(ci);
-            }
-            send_checked(msg_ctx, throttle, ban, chat_jid, image_message(up, opts)).await?;
-            Ok(())
+            send_media(msg_ctx, throttle, ban, bytes, mime, None).await
         }
         "webp" if is_img || is_vid => {
             let is_anim = is_vid || media.is_animated;
@@ -1429,17 +1364,7 @@ pub async fn convert_and_send(
             let bytes = tokio::task::spawn_blocking(move || extract_mp3_from_bytes(&media.bytes, &in_ext))
                 .await
                 .map_err(|e| BotError::PluginExec(format!("worker MP3 gagal: {e}")))??;
-            let up = msg_ctx
-                .client
-                .upload(bytes, MediaType::Audio, UploadOptions::default())
-                .await
-                .map_err(|e| BotError::WhatsApp(format!("unggah audio gagal: {e}")))?;
-            let mut opts = AudioOptions::default().with_mimetype("audio/mpeg").with_ptt(false);
-            if let Some(ci) = quote_ctx {
-                opts = opts.with_context_info(ci);
-            }
-            send_checked(msg_ctx, throttle, ban, chat_jid, audio_message(up, opts)).await?;
-            Ok(())
+            send_audio(msg_ctx, throttle, ban, bytes, "audio/mpeg", false).await
         }
         "wav" | "flac" | "aac" | "m4a" if is_vid || is_aud => {
             let fmt = req.target.clone();
@@ -1481,19 +1406,7 @@ pub async fn convert_and_send(
             })
             .await
             .map_err(|e| BotError::PluginExec(format!("worker OGG gagal: {e}")))??;
-            let up = msg_ctx
-                .client
-                .upload(bytes, MediaType::Audio, UploadOptions::default())
-                .await
-                .map_err(|e| BotError::WhatsApp(format!("unggah OGG gagal: {e}")))?;
-            let mut opts = AudioOptions::default()
-                .with_mimetype("audio/ogg; codecs=opus")
-                .with_ptt(as_ptt);
-            if let Some(ci) = quote_ctx {
-                opts = opts.with_context_info(ci);
-            }
-            send_checked(msg_ctx, throttle, ban, chat_jid, audio_message(up, opts)).await?;
-            Ok(())
+            send_audio(msg_ctx, throttle, ban, bytes, "audio/ogg; codecs=opus", as_ptt).await
         }
         "mp4" | "gif" if is_vid || media.kind == SourceKind::Sticker => {
             let as_gif = req.target == "gif";
@@ -1714,29 +1627,22 @@ pub async fn upscale_and_send(
     let caption = format!(
         "♯ *IMAGE UPSCALED ({scale}x)*\n> *Engine:* {engine_name}\n> *Ukuran:* {kb:.1} KB"
     );
-    let up = msg_ctx
-        .client
-        .upload(out_bytes, MediaType::Image, UploadOptions::default())
-        .await
-        .map_err(|e| BotError::WhatsApp(format!("unggah gambar HD gagal: {e}")))?;
-    let opts = ImageOptions::default()
-        .with_mimetype("image/jpeg")
-        .with_caption(caption)
-        .with_context_info(Box::new(msg_ctx.build_quote_context()));
-    send_checked(
-        msg_ctx,
-        throttle,
-        ban,
-        &msg_ctx.info.source.chat,
-        image_message(up, opts),
-    )
-    .await?;
-    Ok(())
+    send_media(msg_ctx, throttle, ban, out_bytes, "image/jpeg", Some(&caption)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_name_cannot_carry_a_path() {
+        assert_eq!(base_file_name("../../.env").as_deref(), Some(".env"));
+        assert_eq!(base_file_name("/root/.ssh/authorized_keys").as_deref(), Some("authorized_keys"));
+        assert_eq!(base_file_name(r"..\..\x.bat").as_deref(), Some("x.bat"));
+        assert_eq!(base_file_name("laporan akhir.pdf").as_deref(), Some("laporan akhir.pdf"));
+        assert_eq!(base_file_name(".."), None);
+        assert_eq!(base_file_name(""), None);
+    }
 
     #[test]
     fn normalizes_and_parses_convert_specs() {

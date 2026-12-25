@@ -1,0 +1,15 @@
+[Unit]
+Description=CelRust WhatsApp bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=root
+WorkingDirectory=/root/celrs
+ExecStart=/root/celrs/target/release/cel-bot
+# .restart keluar dengan kode 0, jadi on-failure akan mematikan bot seterusnya.
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

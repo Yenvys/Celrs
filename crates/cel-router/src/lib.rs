@@ -73,7 +73,6 @@ mod tests {
             scope: CommandScope::GroupOnly,
             owner_only: false,
             admin_only: true,
-            bot_admin_only: true,
             ..PluginMeta::simple("kick", &["kick"], CommandCategory::Owner, "test")
         };
 
@@ -86,13 +85,13 @@ mod tests {
 
         // SelfOnly blocks non-owner silently
         assert_eq!(
-            authorize(&non_owner, &meta, BotMode::SelfOnly, false).unwrap_err(),
+            authorize(&non_owner, &meta, BotMode::SelfOnly).unwrap_err(),
             DenyReason::ModeRestricted(BotMode::SelfOnly)
         );
 
-        // Public mode hits GroupOnly before AdminOnly/BotAdminOnly
+        // Public mode hits GroupOnly before AdminOnly
         assert_eq!(
-            authorize(&non_owner, &meta, BotMode::Public, false).unwrap_err(),
+            authorize(&non_owner, &meta, BotMode::Public).unwrap_err(),
             DenyReason::GroupOnly
         );
 
@@ -103,35 +102,26 @@ mod tests {
             ..non_owner.clone()
         };
         assert_eq!(
-            authorize(&group_user, &meta, BotMode::Public, false).unwrap_err(),
+            authorize(&group_user, &meta, BotMode::Public).unwrap_err(),
             DenyReason::GroupAdminOnly
         );
 
-        // Group admin + bot not admin hits BotAdminOnly
         let group_admin = Caller {
             is_admin: true,
-            is_bot_admin: false,
             ..group_user
         };
-        assert_eq!(
-            authorize(&group_admin, &meta, BotMode::Public, false).unwrap_err(),
-            DenyReason::BotAdminOnly
-        );
-
-        let mut group_bot_admin = group_admin;
-        group_bot_admin.is_bot_admin = true;
-        assert!(authorize(&group_bot_admin, &meta, BotMode::Public, false).is_ok());
+        assert!(authorize(&group_admin, &meta, BotMode::Public).is_ok());
     }
 
     #[test]
     fn parser_supports_optional_no_prefix_mode() {
         let prefixes = vec![".".to_owned()];
-        let bare = parse_command_with_options("ping fast", &prefixes, true).unwrap();
+        let bare = parse_command_with_options("ping fast", &prefixes, true, false).unwrap();
         assert!(!bare.used_prefix);
         assert_eq!(bare.command, "ping");
         assert_eq!(bare.query, "fast");
         assert_eq!(
-            parse_command_with_options("halo!", &prefixes, true).unwrap_err(),
+            parse_command_with_options("halo!", &prefixes, true, false).unwrap_err(),
             SkipReason::NoMatchingPrefix
         );
     }
@@ -140,12 +130,13 @@ mod tests {
     fn parser_supports_direct_and_prefixed_sigil_commands() {
         let prefixes = vec!["!".to_owned()];
 
-        let eval_direct = parse_command("> 1 + 1", &prefixes).unwrap();
+        let bare = |body| parse_command_with_options(body, &prefixes, false, true).unwrap();
+        let eval_direct = bare("> 1 + 1");
         assert_eq!(eval_direct.command, ">");
         assert_eq!(eval_direct.query, "1 + 1");
         assert_eq!(eval_direct.prefix, "");
 
-        let exec_tight = parse_command("$ls -la", &prefixes).unwrap();
+        let exec_tight = bare("$ls -la");
         assert_eq!(exec_tight.command, "$");
         assert_eq!(exec_tight.query, "ls -la");
 
@@ -154,10 +145,24 @@ mod tests {
         assert_eq!(exec_prefixed.query, "git status");
         assert_eq!(exec_prefixed.prefix, "!");
 
-        let vps_direct = parse_command("~stat", &prefixes).unwrap();
+        let vps_direct = bare("~stat");
         assert_eq!(vps_direct.command, "~");
         assert_eq!(vps_direct.query, "stat");
         assert_eq!(vps_direct.prefix, "");
+    }
+
+    #[test]
+    fn bare_sigils_are_plain_text_where_not_allowed() {
+        let prefixes = vec!["!".to_owned()];
+        for body in ["> kata dia gitu", "$5 aja bro", "~coret~"] {
+            for no_prefix in [false, true] {
+                assert_eq!(
+                    parse_command_with_options(body, &prefixes, no_prefix, false).unwrap_err(),
+                    SkipReason::NoMatchingPrefix,
+                    "{body}"
+                );
+            }
+        }
     }
 
     #[test]

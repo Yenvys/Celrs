@@ -32,6 +32,16 @@ fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
+/// Emoji sequences are full of these, so only long runs of them are suspicious, not the total.
+fn is_emoji_joiner(c: char) -> bool {
+    matches!(c, '\u{200D}' | '\u{FE0F}')
+}
+
+/// Vowel marks sit on almost every letter of vocalized Arabic, so only stacked ones are suspicious.
+fn is_arabic_vowel_mark(c: char) -> bool {
+    matches!(c, '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}')
+}
+
 fn is_blank_filler(c: char) -> bool {
     matches!(
         c,
@@ -124,7 +134,7 @@ pub fn scan_text_with_limit(text: &str, max_chars: usize) -> Result<(), Security
 
         if is_zero_width(c) {
             zero_run += 1;
-            hidden_total += 1;
+            hidden_total += usize::from(!is_emoji_joiner(c));
             if zero_run >= 4 || hidden_total > MAX_HIDDEN_MARKERS {
                 return Err(SecurityThreat::HiddenWatermark);
             }
@@ -134,7 +144,7 @@ pub fn scan_text_with_limit(text: &str, max_chars: usize) -> Result<(), Security
 
         if is_variation_selector(c) {
             vs_run += 1;
-            hidden_total += 1;
+            hidden_total += usize::from(!is_emoji_joiner(c));
             if vs_run >= 3 || hidden_total > MAX_HIDDEN_MARKERS {
                 return Err(SecurityThreat::HiddenWatermark);
             }
@@ -170,7 +180,7 @@ pub fn scan_text_with_limit(text: &str, max_chars: usize) -> Result<(), Security
 
         if is_combining_or_crash_mark(c) {
             combining_run += 1;
-            combining_total += 1;
+            combining_total += usize::from(!is_arabic_vowel_mark(c));
             if combining_run > MAX_CONSECUTIVE_COMBINING || combining_total > MAX_TOTAL_COMBINING {
                 return Err(SecurityThreat::CombiningFlood);
             }
@@ -222,6 +232,23 @@ mod tests {
         assert!(scan_message(".ping").is_ok());
         assert!(scan_message("Halo 🇮🇩 👨‍👩‍👧‍👦 teks biasa").is_ok());
         assert!(scan_message(&"a".repeat(55_000)).is_ok());
+    }
+
+    #[test]
+    fn allows_many_emoji_and_vocalized_arabic() {
+        assert_eq!(scan_message(&"❤️ ".repeat(40)), Ok(()));
+        assert_eq!(scan_message(&"👨‍👩‍👧‍👦 ".repeat(20)), Ok(()));
+        let basmalah = "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ ";
+        assert_eq!(scan_message(&basmalah.repeat(40)), Ok(()));
+    }
+
+    #[test]
+    fn blocks_scattered_watermarks_and_stacked_marks() {
+        assert_eq!(scan_message(&"a\u{200B}".repeat(25)), Err(SecurityThreat::HiddenWatermark));
+        assert_eq!(scan_message(&"\u{200D}".repeat(4)), Err(SecurityThreat::HiddenWatermark));
+        assert_eq!(scan_message(&"\u{FE0F}".repeat(3)), Err(SecurityThreat::HiddenWatermark));
+        let stacked = format!("ب{}", "\u{064E}".repeat(26));
+        assert_eq!(scan_message(&stacked), Err(SecurityThreat::CombiningFlood));
     }
 
     #[test]

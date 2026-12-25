@@ -29,7 +29,10 @@ fn handle_hd(ctx: &PluginContext) -> BotResult<()> {
                 &format!("{} (upscale 2x default)", ctx.command),
                 &format!("{} 4x (upscale 4x Ultra HD)", ctx.command),
             ],
-            &["Kirim foto dengan caption perintah atau reply foto yang ingin diperjelas."],
+            &[
+                "Kirim foto dengan caption perintah atau reply foto yang ingin diperjelas.",
+                "Foto dikirim ke server iLoveIMG, jangan untuk foto rahasia.",
+            ],
             "Image Upscaler & HD Enhancer",
         ));
     }

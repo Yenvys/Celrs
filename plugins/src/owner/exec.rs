@@ -224,21 +224,20 @@ fn apply_inline_env_or_cd(cmd: &str, session: &mut ShellSession) -> Option<Strin
     }
 
     if let Some(rest) = trimmed
-        .strip_prefix("cd ")
-        .or_else(|| trimmed.strip_prefix("cd /d "))
+        .strip_prefix("cd /d ")
         .or_else(|| trimmed.strip_prefix("cd /D "))
+        .or_else(|| trimmed.strip_prefix("cd "))
         && !rest.contains("&&")
         && !rest.contains("||")
         && !rest.contains(';')
         && !rest.contains('\n')
     {
         let raw_path = rest.trim().trim_matches(|c| matches!(c, '"' | '\''));
-        let target = if raw_path == "~" {
+        // `join` replaces the base when the path is absolute, and adds nothing for a bare `~`.
+        let target = if raw_path == "~" || raw_path.starts_with("~/") {
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from)
-        } else if Path::new(raw_path).is_absolute() {
-            Some(PathBuf::from(raw_path))
+                .map(|home| PathBuf::from(home).join(raw_path[1..].trim_start_matches('/')))
         } else {
             Some(session.cwd.join(raw_path))
         };
@@ -254,6 +253,7 @@ fn apply_inline_env_or_cd(cmd: &str, session: &mut ShellSession) -> Option<Strin
     if let Some(assign) = trimmed.strip_prefix("export ")
         && !assign.contains("&&")
         && !assign.contains(';')
+        && !assign.contains('\n')
         && let Some((k, v)) = assign.split_once('=')
     {
         let key = k.trim();
@@ -377,7 +377,7 @@ fn handle_exec(ctx: &PluginContext) -> BotResult<()> {
     }
 
     let (stdout_buf, stderr_buf, status, timed_out) =
-        run_command_with_timeout(command, timeout)?;
+        run_command_with_timeout(&mut command, timeout)?;
 
     let raw_stdout = String::from_utf8_lossy(&stdout_buf);
     let (clean_stdout, next_cwd) = strip_cwd_marker(&raw_stdout);
@@ -434,6 +434,31 @@ fn handle_exec(ctx: &PluginContext) -> BotResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cd_expands_the_home_folder() {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap();
+        let mut session = ShellSession::new();
+        apply_inline_env_or_cd("cd ~/.", &mut session);
+        assert_eq!(session.cwd, std::fs::canonicalize(home).unwrap());
+    }
+
+    #[test]
+    fn cd_accepts_the_windows_drive_flag() {
+        let mut session = ShellSession::new();
+        let temp = std::env::temp_dir();
+        apply_inline_env_or_cd(&format!("cd /d {}", temp.display()), &mut session);
+        assert_eq!(session.cwd, std::fs::canonicalize(temp).unwrap());
+    }
+
+    #[test]
+    fn multi_line_export_goes_to_the_shell() {
+        let mut session = ShellSession::new();
+        assert!(apply_inline_env_or_cd("export A=1\necho hi", &mut session).is_none());
+        assert!(session.env.is_empty());
+        assert!(apply_inline_env_or_cd("export A=1", &mut session).is_some());
+        assert_eq!(session.env["A"], "1");
+    }
 
     #[test]
     fn parses_exec_flags_without_corrupting_command() {

@@ -1,6 +1,5 @@
 use cel_types::{BotMode, BotResult, DefenseConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,11 +12,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct PersistedState {
     pub mode: BotMode,
     #[serde(default)]
-    pub disabled_plugins: HashSet<String>,
-    #[serde(default)]
     pub spyrvo_global: bool,
-    #[serde(default)]
-    pub spyrvo_chats: HashSet<String>,
     #[serde(default)]
     pub spyrvo_target: Option<String>,
     #[serde(default)]
@@ -40,9 +35,7 @@ impl Default for PersistedState {
     fn default() -> Self {
         Self {
             mode: BotMode::SelfOnly,
-            disabled_plugins: HashSet::new(),
             spyrvo_global: false,
-            spyrvo_chats: HashSet::new(),
             spyrvo_target: None,
             defense: DefenseConfig::default(),
             prefixes: None,
@@ -65,14 +58,21 @@ impl RuntimeState {
     pub fn load_or_init(path: impl Into<PathBuf>, default_mode: BotMode) -> BotResult<Self> {
         let path = path.into();
         let persisted = if path.exists() {
-            let raw = fs::read_to_string(&path)?;
-            serde_json::from_str::<PersistedState>(&raw).unwrap_or_else(|err| {
-                tracing::warn!("state.json korup ({err}), reset ke default");
-                PersistedState {
-                    mode: default_mode,
-                    ..Default::default()
+            match serde_json::from_slice::<PersistedState>(&fs::read(&path)?) {
+                Ok(state) => state,
+                Err(err) => {
+                    let backup = path.with_extension("json.bad");
+                    fs::rename(&path, &backup)?;
+                    tracing::warn!(
+                        "state.json korup ({err}), reset ke default; file lama disimpan di {}",
+                        backup.display()
+                    );
+                    PersistedState {
+                        mode: default_mode,
+                        ..Default::default()
+                    }
                 }
-            })
+            }
         } else {
             let initial = PersistedState {
                 mode: default_mode,
@@ -93,43 +93,22 @@ impl RuntimeState {
         self.inner.read().map(|g| g.mode).unwrap_or_default()
     }
 
+    /// Saves while still holding the lock, so an older snapshot can never overwrite a newer one.
     fn update_and_save(&self, mutate: impl FnOnce(&mut PersistedState)) -> BotResult<()> {
-        let snapshot = {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            mutate(&mut guard);
-            guard.clone()
-        };
-        save_atomic(&self.path, &snapshot)
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        mutate(&mut guard);
+        save_atomic(&self.path, &guard)
     }
 
     pub fn set_mode(&self, mode: BotMode) -> BotResult<()> {
         self.update_and_save(|s| s.mode = mode)
     }
 
-    pub fn is_spyrvo_enabled(&self, _chat_jid: &str) -> bool {
+    pub fn spyrvo_global(&self) -> bool {
         self.inner
             .read()
             .map(|g| g.spyrvo_global)
             .unwrap_or(false)
-    }
-
-    pub fn spyrvo_status(&self, chat_jid: &str) -> (bool, bool, Vec<String>) {
-        let Ok(guard) = self.inner.read() else {
-            return (false, false, Vec::new());
-        };
-        let mut list: Vec<String> = guard.spyrvo_chats.iter().cloned().collect();
-        list.sort();
-        (guard.spyrvo_chats.contains(chat_jid), guard.spyrvo_global, list)
-    }
-
-    pub fn set_spyrvo_chat(&self, chat_jid: &str, enabled: bool) -> BotResult<()> {
-        self.update_and_save(|s| {
-            if enabled {
-                s.spyrvo_chats.insert(chat_jid.to_owned());
-            } else {
-                s.spyrvo_chats.remove(chat_jid);
-            }
-        })
     }
 
     pub fn set_spyrvo_global(&self, enabled: bool) -> BotResult<()> {
@@ -234,32 +213,19 @@ impl RuntimeState {
 
     /// Marks delivered referral URLs as seen (capped to last 150) and persists atomically.
     pub fn mark_claude_referrals_seen(&self, urls: &[String]) -> BotResult<()> {
-        let mut changed = false;
-        let snapshot = {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            for url in urls {
-                if !guard.claude_watch_seen.iter().any(|seen| seen == url) {
-                    guard.claude_watch_seen.push(url.clone());
-                    changed = true;
-                }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let before = guard.claude_watch_seen.len();
+        for url in urls {
+            if !guard.claude_watch_seen.contains(url) {
+                guard.claude_watch_seen.push(url.clone());
             }
-            if guard.claude_watch_seen.len() > 150 {
-                let excess = guard.claude_watch_seen.len() - 150;
-                guard.claude_watch_seen.drain(..excess);
-            }
-            changed.then(|| guard.clone())
-        };
-        if let Some(snap) = snapshot {
-            save_atomic(&self.path, &snap)?;
         }
-        Ok(())
-    }
-
-    pub fn is_plugin_disabled(&self, name: &str) -> bool {
-        self.inner
-            .read()
-            .map(|g| g.disabled_plugins.contains(name))
-            .unwrap_or(false)
+        if guard.claude_watch_seen.len() == before {
+            return Ok(());
+        }
+        let excess = guard.claude_watch_seen.len().saturating_sub(150);
+        guard.claude_watch_seen.drain(..excess);
+        save_atomic(&self.path, &guard)
     }
 
     pub fn uptime_secs(&self) -> u64 {
@@ -290,24 +256,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persists_spyrvo_chat_and_global_flags() {
+    fn corrupt_state_is_kept_as_a_backup() {
+        let path = std::env::temp_dir().join(format!("cel-state-bad-{}.json", std::process::id()));
+        let backup = path.with_extension("json.bad");
+        fs::write(&path, b"{\"mode\": \xff rusak").unwrap();
+        let state = RuntimeState::load_or_init(&path, BotMode::Public).unwrap();
+        assert_eq!(state.mode(), BotMode::Public);
+        assert_eq!(fs::read(&backup).unwrap(), b"{\"mode\": \xff rusak");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
+    }
+
+    #[test]
+    fn file_matches_memory_after_parallel_changes() {
+        let path = std::env::temp_dir().join(format!("cel-state-par-{}.json", std::process::id()));
+        let state = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
+        for _ in 0..10 {
+            std::thread::scope(|scope| {
+                for t in 0..8 {
+                    let state = &state;
+                    scope.spawn(move || {
+                        for i in 0..5 {
+                            state.set_claude_watch_target(Some(format!("{t}-{i}"))).unwrap();
+                        }
+                    });
+                }
+            });
+            let on_disk = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
+            assert_eq!(on_disk.claude_watch_target(), state.claude_watch_target());
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn persists_settings_across_restarts() {
         let path = std::env::temp_dir().join(format!("cel-state-{}.json", std::process::id()));
         let _ = fs::remove_file(&path);
 
         {
             let st = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
-            assert!(!st.is_spyrvo_enabled("123@g.us"));
-            assert!(!st.is_spyrvo_enabled("628111@s.whatsapp.net"));
+            assert!(!st.spyrvo_global());
             st.set_spyrvo_global(true).unwrap();
-            assert!(st.is_spyrvo_enabled("123@g.us"));
-            assert!(st.is_spyrvo_enabled("628111@s.whatsapp.net"));
-            st.set_spyrvo_global(false).unwrap();
-            assert!(!st.is_spyrvo_enabled("123@g.us"));
         }
 
+        // Files written by older versions still carry keys that were removed since.
+        let old = fs::read_to_string(&path).unwrap().replacen('{', r#"{"spyrvo_chats": ["1@g.us"], "disabled_plugins": ["dl"],"#, 1);
+        fs::write(&path, old).unwrap();
         let reloaded = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();
-        let (_, global, _) = reloaded.spyrvo_status("123@g.us");
-        assert!(!global);
+        assert!(reloaded.spyrvo_global());
 
         reloaded.set_prefix_config(Some(Vec::new()), Some(true)).unwrap();
         let reloaded2 = RuntimeState::load_or_init(&path, BotMode::SelfOnly).unwrap();

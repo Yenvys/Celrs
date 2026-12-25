@@ -19,7 +19,7 @@ enum RestartAction {
     },
 }
 
-fn find_repo_root() -> Option<PathBuf> {
+pub(super) fn find_repo_root() -> Option<PathBuf> {
     let mut seeds = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         seeds.push(cwd);
@@ -145,7 +145,7 @@ fn run_step(
             cmd.env("PATH", joined);
         }
     }
-    let (stdout, stderr, status, timed_out) = run_command_with_timeout(cmd, timeout)
+    let (stdout, stderr, status, timed_out) = run_command_with_timeout(&mut cmd, timeout)
         .map_err(|e| format!("gagal menjalankan _{}_: {e}", bin.display()))?;
     if timed_out {
         return Err(format!("perintah timeout ({} detik)", timeout.as_secs()));
@@ -209,7 +209,7 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                 &format!("{} -f (fetch + reset --hard origin lalu build & restart)", ctx.command),
                 &format!("{} build (paksa compile ulang binary lalu restart)", ctx.command),
             ],
-            &["Secara default _.restart_ otomatis menjalankan _git pull_ dan rebuild jika ada commit baru."],
+            &["Secara default _.restart_ otomatis menjalankan _git pull_ lalu build (cepat kalau tidak ada perubahan)."],
             "Auto-Update & Restart Bot",
         )),
         RestartAction::Update {
@@ -222,7 +222,6 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
             let root_ref = root.as_deref();
             let before = git_short_head(root_ref);
             let mut summary = vec!["♯ *UPDATE & RESTART*".to_owned()];
-            let mut changed = false;
 
             if pull {
                 let pull_res = if force_pull {
@@ -264,7 +263,6 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                 match pull_res {
                     Ok(msg) => {
                         let after = git_short_head(root_ref);
-                        changed = before != after;
                         let first_line = msg.lines().last().unwrap_or("ok");
                         summary.push(format!("> *Git:* _{before}_ -> _{after}_ ({first_line})"));
                     }
@@ -279,8 +277,8 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                 }
             }
 
-            let should_build = build && (!pull || changed || !is_release_running());
-            if should_build {
+            // Always build: after a failed build there is no new commit, yet the binary is still old.
+            if build {
                 let (cargo_bin, cargo_dir) = find_cargo_bin();
                 let release = is_release_running();
                 let profile = if release { "release" } else { "debug" };
@@ -316,8 +314,6 @@ fn handle_restart(ctx: &PluginContext) -> BotResult<()> {
                         return ctx.reply(messages::error(&format!("_cargo build_ gagal:\n{tail}")));
                     }
                 }
-            } else if pull && !changed {
-                summary.push("> *Build:* dilewati (sudah versi terbaru)".to_owned());
             }
 
             summary.push("> Memulai ulang proses bot...".to_owned());

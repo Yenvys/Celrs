@@ -38,7 +38,8 @@ pub fn dispatch(
     }
 
     let (prefixes, no_prefix) = state.effective_prefixes(&cfg.prefixes, cfg.no_prefix);
-    let parsed = match parse_command_with_options(&msg.body, &prefixes, no_prefix) {
+    let bare_sigil = msg.caller.is_self_chat && !msg.is_forwarded;
+    let parsed = match parse_command_with_options(&msg.body, &prefixes, no_prefix, bare_sigil) {
         Ok(p) => p,
         Err(reason) => return DispatchOutcome::Skipped(reason),
     };
@@ -62,12 +63,11 @@ pub fn dispatch(
     };
 
     let mode = state.mode();
-    let disabled = state.is_plugin_disabled(entry.meta.name);
-    if let Err(reason) = authorize(&msg.caller, &entry.meta, mode, disabled) {
+    if let Err(reason) = authorize(&msg.caller, &entry.meta, mode) {
         let should_notify = reason.should_notify_user()
             && (parsed.used_prefix || !matches!(reason, DenyReason::OwnerOnly));
         if should_notify {
-            let _ = actions.reply_text(&messages::deny_for(cfg.lang, &reason));
+            let _ = actions.reply_text(&messages::warn(&reason.message()));
         }
         return DispatchOutcome::Denied(reason);
     }

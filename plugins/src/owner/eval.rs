@@ -20,12 +20,14 @@ const ctx = {
 };
 (async () => {
   const code = process.env.CEL_CODE || '';
-  let result;
+  let body = code;
   try {
-    result = await eval(code);
+    // Compile only: running the code to find out would repeat its side effects.
+    new (require('node:vm').Script)(code);
   } catch {
-    result = await eval(`(async () => { ${code} })()`);
+    body = `(async () => { ${code} })()`;
   }
+  const result = await eval(body);
   if (typeof result !== 'undefined') {
     process.stdout.write(
       typeof result === 'string'
@@ -117,7 +119,7 @@ fn handle_eval(ctx: &PluginContext) -> BotResult<()> {
         .env("CEL_QUOTED", quoted_body)
         .env("CEL_PLUGINS", ctx.plugins.len().to_string());
 
-    let (stdout_buf, stderr_buf, _, timed_out) = run_command_with_timeout(command, EVAL_TIMEOUT)?;
+    let (stdout_buf, stderr_buf, _, timed_out) = run_command_with_timeout(&mut command, EVAL_TIMEOUT)?;
     if timed_out {
         return ctx.reply(messages::warn(
             "Eksekusi _.eval_ dihentikan karena melebihi batas waktu 15 detik.",
@@ -145,10 +147,32 @@ fn handle_eval(ctx: &PluginContext) -> BotResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::NODE_HARNESS;
+    use super::*;
+
+    /// `None` when this machine has no Node.js.
+    fn run_js(code: &str) -> Option<(String, String)> {
+        if eval_runtime()?.0 != "node" {
+            return None;
+        }
+        let mut command = Command::new("node");
+        command.args(["-e", NODE_HARNESS]).env("CEL_CODE", code);
+        let (stdout, stderr, _, _) = run_command_with_timeout(&mut command, EVAL_TIMEOUT).unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+        Some((text(stdout), text(stderr)))
+    }
 
     #[test]
-    fn node_harness_keeps_valid_template_literal() {
-        assert!(NODE_HARNESS.contains("eval(`(async () => { ${code} })()`)"));
+    fn failing_code_runs_only_once() {
+        let Some((stdout, stderr)) = run_js("console.log('kirim'); JSON.parse('{')") else { return };
+        assert_eq!(stdout.matches("kirim").count(), 1);
+        assert!(stderr.contains("SyntaxError"));
+    }
+
+    #[test]
+    fn code_with_await_or_return_still_runs() {
+        let Some((stdout, _)) = run_js("const x = await Promise.resolve(41); return x + 1") else { return };
+        assert_eq!(stdout, "42");
+        assert_eq!(run_js("1 + 1").unwrap().0, "2");
+        assert!(run_js("1 +").unwrap().1.contains("SyntaxError"));
     }
 }

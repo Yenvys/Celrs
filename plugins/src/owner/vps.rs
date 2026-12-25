@@ -1,4 +1,4 @@
-use super::{reply_chunked, run_command_with_timeout};
+use super::{kill_tree, own_group, reply_chunked, run_command_with_timeout};
 use cel_core::{collect_stats, format_bytes, format_duration as fmt_duration, messages, unix_now_secs};
 use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 use std::collections::BTreeMap;
@@ -31,7 +31,7 @@ static BG_JOBS: LazyLock<Mutex<BTreeMap<u64, BgJob>>> =
 fn run_quick(bin: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
-    let (stdout, stderr, status, timed_out) = run_command_with_timeout(cmd, timeout)
+    let (stdout, stderr, status, timed_out) = run_command_with_timeout(&mut cmd, timeout)
         .map_err(|e| format!("gagal menjalankan _{bin}_: {e}"))?;
     if timed_out {
         return Err(format!("_{bin}_ timeout ({}s)", timeout.as_secs()));
@@ -427,6 +427,12 @@ impl Drop for DirDropGuard {
 }
 
 fn handle_backup(ctx: &PluginContext) -> BotResult<()> {
+    // The archive holds every secret of the bot, and whoever has wa.db can take over the account.
+    if !ctx.msg.caller.is_self_chat {
+        return ctx.reply(messages::warn(
+            "Backup berisi _.env_ dan sesi WhatsApp, jadi cuma dikirim di chat ke nomor sendiri.",
+        ));
+    }
     let _ = ctx.react("⏳");
     let ts = unix_now_secs();
     let stage = DirDropGuard(std::env::temp_dir().join(format!("cel_bak_{}_{}", std::process::id(), ts)));
@@ -547,25 +553,22 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
             let Some(id) = sub_args.get(1).and_then(|s| s.parse::<u64>().ok()) else {
                 return ctx.reply(messages::warn("Contoh: _~ bg stop 1_"));
             };
-            let pid_opt = BG_JOBS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&id)
-                .map(|j| j.pid);
-            let Some(pid) = pid_opt else {
-                return ctx.reply(messages::warn(&format!("Job #{id} tidak ditemukan.")));
+            let set_status = |from: &str, to: &str| {
+                let mut jobs = BG_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                let job = jobs.get_mut(&id).filter(|j| j.status == from)?;
+                job.status = to.to_owned();
+                Some(job.pid)
             };
-            let res = if cfg!(unix) {
-                run_quick("kill", &["-9", &pid.to_string()], CMD_TIMEOUT)
-            } else {
-                run_quick("taskkill", &["/PID", &pid.to_string(), "/T", "/F"], CMD_TIMEOUT)
+            // Marked first, so the thread waiting for the job reports STOPPED and not a failed exit.
+            let Some(pid) = set_status("RUNNING", "STOPPED") else {
+                return ctx.reply(messages::warn(&format!("Job #{id} tidak berjalan.")));
             };
-            if let Some(j) = BG_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
-                j.status = "STOPPED".to_owned();
-            }
-            match res {
-                Ok(_) => ctx.reply(messages::ok(&format!("Job #{id} (PID _{pid}_) dihentikan."))),
-                Err(e) => ctx.reply(messages::error(&format!("Gagal stop job #{id}: {e}"))),
+            match kill_tree(pid) {
+                Ok(()) => ctx.reply(messages::ok(&format!("Job #{id} (PID _{pid}_) dihentikan."))),
+                Err(e) => {
+                    set_status("STOPPED", "RUNNING");
+                    ctx.reply(messages::error(&format!("Gagal stop job #{id}: {e}")))
+                }
             }
         }
         _ => {
@@ -599,7 +602,7 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
                 c
             };
             cmd.stdout(Stdio::from(out_file)).stderr(Stdio::from(err_file));
-            let mut child = cmd.spawn()?;
+            let mut child = own_group(&mut cmd).spawn()?;
             let pid = child.id();
 
             {
@@ -643,12 +646,15 @@ fn handle_bg(ctx: &PluginContext, sub_args: &[&str], raw_after_bg: &str) -> BotR
                     .and_then(|s| s.code())
                     .unwrap_or(-1);
                 let elapsed = fmt_duration(t0.elapsed().as_secs());
-                let state_str = if code == 0 {
+                let mut state_str = if code == 0 {
                     "DONE (0)".to_owned()
                 } else {
                     format!("EXIT ({code})")
                 };
                 if let Some(j) = BG_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+                    if j.status == "STOPPED" {
+                        state_str = j.status.clone();
+                    }
                     j.status = state_str.clone();
                 }
                 let raw = fs::read_to_string(&log_path).unwrap_or_default();
@@ -758,6 +764,46 @@ fn handle_vps(ctx: &PluginContext) -> BotResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::testing::{Recorder, context};
+    use cel_plugin_api::Caller;
+    use std::sync::Arc;
+
+    #[test]
+    fn backup_is_only_sent_to_the_own_chat() {
+        let actions = Arc::new(Recorder::default());
+        let group = Caller { is_owner: true, is_group: true, ..Default::default() };
+        handle_backup(&context(&actions, group)).unwrap();
+        assert!(actions.files.lock().unwrap().is_empty());
+        assert!(actions.replies.lock().unwrap()[0].contains("nomor sendiri"));
+
+        let own_chat = Caller { is_owner: true, is_self_chat: true, ..Default::default() };
+        handle_backup(&context(&actions, own_chat)).unwrap();
+        assert_eq!(actions.files.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stopping_a_job_also_stops_what_its_shell_started() {
+        let actions = Arc::new(Recorder::default());
+        let ctx = context(&actions, Caller::default());
+        let slow = if cfg!(windows) { "ping -n 20 127.0.0.1 & echo done" } else { "sleep 20; echo done" };
+        handle_bg(&ctx, &["run"], &format!("run {slow}")).unwrap();
+        let (id, log) = {
+            let jobs = BG_JOBS.lock().unwrap();
+            let job = jobs.values().next_back().unwrap();
+            (job.id.to_string(), job.log_path.clone())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        handle_bg(&ctx, &["stop", &id], "").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert_eq!(BG_JOBS.lock().unwrap().values().next_back().unwrap().status, "STOPPED");
+        // The log can only be deleted on Windows once no process has it open any more.
+        assert!(!fs::read_to_string(&log).unwrap().contains("done"));
+        fs::remove_file(&log).unwrap();
+        // A finished job's PID may already belong to another process.
+        handle_bg(&ctx, &["stop", &id], "").unwrap();
+        assert!(actions.replies.lock().unwrap().last().unwrap().contains("tidak berjalan"));
+    }
 
     #[test]
     fn parses_vps_subcommands_cleanly() {

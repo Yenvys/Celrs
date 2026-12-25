@@ -1,8 +1,9 @@
 use crate::actions::own_numbers;
-use crate::identity;
+use crate::identity::{self, ResolvedIdentity};
 use crate::roster::{RosterCache, collect_admin_ids};
 use cel_core::{BotConfig, is_lid_like_jid, normalize_digits};
 use cel_types::{Caller, IncomingMessage, QuotedMessage, SkipReason};
+use std::collections::HashSet;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -90,6 +91,18 @@ async fn extract_quoted(ctx: &MessageContext) -> Option<QuotedMessage> {
     })
 }
 
+/// Guards shell access: a listed owner counts only by phone number, never by LID digits.
+fn is_owner_sender(
+    owners: &HashSet<String>,
+    is_from_me: bool,
+    resolved: &ResolvedIdentity,
+    raw_jid: &str,
+) -> bool {
+    is_from_me
+        || (!is_lid_like_jid(&resolved.jid) && owners.contains(&resolved.num))
+        || (!is_lid_like_jid(raw_jid) && owners.contains(&normalize_digits(raw_jid)))
+}
+
 pub async fn build_incoming(
     ctx: &MessageContext,
     cfg: &BotConfig,
@@ -108,10 +121,12 @@ pub async fn build_incoming(
     let raw_sender_num = normalize_digits(&raw_sender_jid);
     let resolved_sender = identity::resolve_sender(ctx).await;
 
-    let sender_phone_match =
-        !is_lid_like_jid(&resolved_sender.jid) && cfg.owners.contains(&resolved_sender.num);
-    let raw_phone_match = !is_lid_like_jid(&raw_sender_jid) && cfg.owners.contains(&raw_sender_num);
-    let is_owner = ctx.info.source.is_from_me || sender_phone_match || raw_phone_match;
+    let is_owner = is_owner_sender(
+        &cfg.owners,
+        ctx.info.source.is_from_me,
+        &resolved_sender,
+        &raw_sender_jid,
+    );
 
     let effective_num = if !resolved_sender.num.is_empty() {
         resolved_sender.num.clone()
@@ -131,12 +146,21 @@ pub async fn build_incoming(
         (false, false)
     };
 
+    let chat_jid = ctx.info.source.chat.to_string();
+    let is_self_chat =
+        !is_group && own_numbers(&ctx.client).contains(&normalize_digits(&chat_jid));
+    let is_forwarded = ctx
+        .message
+        .context_info()
+        .is_some_and(|ci| ci.is_forwarded.unwrap_or(false));
+
     let caller = Caller {
         sender_jid: effective_jid,
         sender_num: effective_num,
-        chat_jid: ctx.info.source.chat.to_string(),
+        chat_jid,
         push_name: ctx.info.push_name.to_string(),
         is_from_me: ctx.info.source.is_from_me,
+        is_self_chat,
         is_owner,
         is_group,
         is_admin,
@@ -149,6 +173,7 @@ pub async fn build_incoming(
         body,
         timestamp_secs: ctx.info.timestamp.as_secs(),
         has_media: message_has_media(&ctx.message),
+        is_forwarded,
         quoted: extract_quoted(ctx).await,
         received_at: Some(received_at),
     })
@@ -176,4 +201,34 @@ async fn resolve_group_roles(
         admin_ids.contains(sender_jid) || (!sender_num.is_empty() && admin_ids.contains(sender_num));
     roster_cache.insert(group_jid, admin_ids, bot_admin);
     (caller_admin, bot_admin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(from_me: bool, resolved_jid: &str, raw_jid: &str) -> bool {
+        let owners = HashSet::from(["6281234567890".to_owned(), "6737123456".to_owned()]);
+        let resolved = ResolvedIdentity {
+            jid: resolved_jid.to_owned(),
+            num: normalize_digits(resolved_jid),
+        };
+        is_owner_sender(&owners, from_me, &resolved, raw_jid)
+    }
+
+    #[test]
+    fn listed_owner_is_recognised() {
+        assert!(check(false, "6281234567890@s.whatsapp.net", "99887766554433@lid"));
+        assert!(check(false, "99887766554433@lid", "6281234567890:12@s.whatsapp.net"));
+        assert!(check(true, "99887766554433@lid", "99887766554433@lid"));
+        assert!(check(false, "6737123456@s.whatsapp.net", "6737123456@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn stranger_is_not_owner() {
+        assert!(!check(false, "6289999999999@s.whatsapp.net", "6289999999999@s.whatsapp.net"));
+        assert!(!check(false, "", ""));
+        // A LID is a random number, so its digits prove nothing even when they equal an owner's.
+        assert!(!check(false, "6281234567890@lid", "6281234567890@lid"));
+    }
 }

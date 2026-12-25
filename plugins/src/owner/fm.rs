@@ -1,8 +1,8 @@
 use super::reply_chunked;
 use cel_core::messages;
-use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
+use cel_plugin_api::{BotError, BotResult, PluginContext, cel_plugin};
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -95,26 +95,37 @@ pub fn lexical_normalize(path: &Path) -> PathBuf {
     }
 }
 
-pub fn resolve_path(cwd: &Path, home: &Path, prev: Option<&Path>, raw: &str) -> PathBuf {
+/// Keeps file commands inside `home`, also when the path goes through a symlink.
+fn confine(target: PathBuf, home: &Path) -> BotResult<PathBuf> {
+    fs::create_dir_all(home)?;
+    let real_home = fs::canonicalize(home)?;
+    // The deepest part that exists; `symlink_metadata` also finds links with a missing target.
+    let real = target
+        .ancestors()
+        .find(|p| p.symlink_metadata().is_ok())
+        .and_then(|p| fs::canonicalize(p).ok());
+    if target.starts_with(home) && real.is_some_and(|r| r.starts_with(&real_home)) {
+        return Ok(target);
+    }
+    Err(BotError::PluginExec(format!(
+        "_{}_ ada di luar _data/Doc_. Pakai _$_ (shell) untuk folder lain.",
+        target.display()
+    )))
+}
+
+pub fn resolve_path(cwd: &Path, home: &Path, prev: Option<&Path>, raw: &str) -> BotResult<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." {
-        return cwd.to_path_buf();
-    }
-    if trimmed == "~" {
-        return home.to_path_buf();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
-        return lexical_normalize(&home.join(rest));
-    }
-    if trimmed == "-" {
-        return prev.unwrap_or(cwd).to_path_buf();
-    }
-    let p = Path::new(trimmed);
-    if p.is_absolute() {
-        lexical_normalize(p)
+    let target = if trimmed == "-" {
+        prev.unwrap_or(cwd).to_path_buf()
+    } else if trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        lexical_normalize(&home.join(rest))
     } else {
-        lexical_normalize(&cwd.join(p))
-    }
+        // `join` replaces the base when the argument is an absolute path.
+        lexical_normalize(&cwd.join(trimmed))
+    };
+    confine(target, home)
 }
 
 pub use cel_core::format_bytes as fmt_size;
@@ -132,10 +143,10 @@ fn split_tail_after_first_token(raw: &str) -> &str {
         .map_or("", |(_, r)| r)
 }
 
-fn is_dangerous_rm_target(target: &Path, home: &Path) -> bool {
-    target.as_os_str().is_empty()
-        || target.parent().is_none()
-        || target == home
+/// Copying `src` onto itself empties the file, and copying it into itself never ends.
+fn overlaps(src: &Path, dst: &Path) -> bool {
+    let same_on_disk = || Some(fs::canonicalize(dst).ok()?.starts_with(fs::canonicalize(src).ok()?));
+    dst.starts_with(src) || same_on_disk().unwrap_or(false)
 }
 
 fn fmt_time_wib(t: SystemTime) -> String {
@@ -160,16 +171,17 @@ fn fmt_time_wib(t: SystemTime) -> String {
     format!("{yr:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} WIB")
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<u64> {
+fn copy_dir_recursive(src: &Path, dst: &Path, home: &Path) -> BotResult<u64> {
     fs::create_dir_all(dst)?;
     let mut files = 0u64;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        let target = dst.join(entry.file_name());
+        let from = confine(entry.path(), home)?;
+        let target = confine(dst.join(entry.file_name()), home)?;
         if entry.file_type()?.is_dir() {
-            files += copy_dir_recursive(&entry.path(), &target)?;
+            files += copy_dir_recursive(&from, &target, home)?;
         } else {
-            fs::copy(entry.path(), target)?;
+            fs::copy(from, target)?;
             files += 1;
         }
     }
@@ -261,19 +273,21 @@ fn build_tree(
     }
 }
 
-fn read_text_preview(path: &Path, max_bytes: usize) -> Result<String, String> {
+fn read_text_preview(path: &Path, max_bytes: usize, from_end: bool) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|e| format!("gagal baca metadata: {e}"))?;
     if meta.is_dir() {
         return Err("target adalah direktori, gunakan _ls_".to_owned());
     }
     let mut f = fs::File::open(path).map_err(|e| format!("gagal membuka file: {e}"))?;
+    let skip = if from_end { meta.len().saturating_sub(max_bytes as u64) } else { 0 };
+    f.seek(SeekFrom::Start(skip)).map_err(|e| format!("gagal membaca file: {e}"))?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes + 1));
     f.by_ref()
         .take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("gagal membaca file: {e}"))?;
 
-    let truncated = buf.len() > max_bytes;
+    let truncated = !from_end && buf.len() > max_bytes;
     if truncated {
         buf.truncate(max_bytes);
     }
@@ -282,6 +296,11 @@ fn read_text_preview(path: &Path, max_bytes: usize) -> Result<String, String> {
             "file biner ({}), gunakan _.getfile_ untuk mengunduh",
             fmt_size(meta.len())
         ));
+    }
+    if skip > 0
+        && let Some(line_end) = buf.iter().position(|&b| b == b'\n')
+    {
+        buf.drain(..=line_end);
     }
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if truncated {
@@ -330,6 +349,7 @@ fn cmd_ls(cwd: &Path, home: &Path, prev: Option<&Path>, args: &[String]) -> BotR
     }
     let path = target_arg
         .map(|t| resolve_path(cwd, home, prev, t))
+        .transpose()?
         .unwrap_or_else(|| cwd.to_path_buf());
 
     if path.is_file() {
@@ -399,21 +419,21 @@ fn resolve_save_dest(
     home: &Path,
     prev: Option<&Path>,
     raw: Option<&str>,
-) -> String {
+) -> BotResult<String> {
     let Some(arg) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         let mut s = cwd.to_string_lossy().into_owned();
         if !s.ends_with(std::path::MAIN_SEPARATOR) {
             s.push(std::path::MAIN_SEPARATOR);
         }
-        return s;
+        return Ok(s);
     };
     let dir_hint = arg.ends_with('/') || arg.ends_with('\\');
-    let resolved = resolve_path(cwd, home, prev, arg);
+    let resolved = resolve_path(cwd, home, prev, arg)?;
     let mut s = resolved.to_string_lossy().into_owned();
     if dir_hint && !s.ends_with(std::path::MAIN_SEPARATOR) {
         s.push(std::path::MAIN_SEPARATOR);
     }
-    s
+    Ok(s)
 }
 
 fn save_media_to_dest(
@@ -423,7 +443,7 @@ fn save_media_to_dest(
     prev: Option<&Path>,
     raw_dest: Option<&str>,
 ) -> BotResult<()> {
-    let dest = resolve_save_dest(cwd, home, prev, raw_dest);
+    let dest = resolve_save_dest(cwd, home, prev, raw_dest)?;
     let _ = ctx.react("⏳");
     match ctx.actions.save_quoted_media(&dest) {
         Ok((saved_path, bytes)) => {
@@ -449,7 +469,7 @@ fn save_media_to_dest(
     category = "owner",
     owner_only = true,
     usage = "<cmd linux> [argumen]",
-    description = "File manager bergaya Linux (base di data/Doc, tetap bebas akses folder lain)"
+    description = "File manager bergaya Linux (terkunci di data/Doc)"
 )]
 fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
     let caller_cmd = ctx.command.to_ascii_lowercase();
@@ -487,6 +507,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                 &[
                     &format!("Working directory saat ini: _{cwd_disp}_"),
                     "Semua perintah di atas bisa langsung dipanggil tanpa _fm_ (misal _.ls_, _.cd .._).",
+                    "Terkunci di _data/Doc_; untuk folder lain pakai shell (_$_).",
                     "Reply media dengan _.getfile_ / _.savefile [sub/]_ untuk simpan ke _data/Doc_.",
                 ],
                 "Linux-Style File Manager",
@@ -517,21 +538,16 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
         },
         "cd" => {
             let target_raw = args.first().map(String::as_str).unwrap_or("~");
-            let next = resolve_path(&cwd, &home, prev.as_deref(), target_raw);
+            let next = resolve_path(&cwd, &home, prev.as_deref(), target_raw)?;
             if !next.is_dir() {
                 return ctx.reply(messages::error(&format!(
                     "Direktori tidak ditemukan: _{}_",
                     next.display()
                 )));
             }
-            let canonical = fs::canonicalize(&next).unwrap_or(next);
             let mut st = FM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.prev = Some(st.cwd.clone());
-            st.cwd = canonical.clone();
-            ctx.reply(messages::ok(&format!(
-                "Pindah ke: _{}_",
-                canonical.display()
-            )))
+            st.prev = Some(std::mem::replace(&mut st.cwd, next.clone()));
+            ctx.reply(messages::ok(&format!("Pindah ke: _{}_", next.display())))
         }
         "cat" => {
             let Some(file_arg) = args.first() else {
@@ -540,8 +556,8 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     ctx.prefix
                 )));
             };
-            let target = resolve_path(&cwd, &home, prev.as_deref(), file_arg);
-            match read_text_preview(&target, MAX_CAT_BYTES) {
+            let target = resolve_path(&cwd, &home, prev.as_deref(), file_arg)?;
+            match read_text_preview(&target, MAX_CAT_BYTES, false) {
                 Ok(text) => reply_chunked(ctx, &text, true),
                 Err(msg) => ctx.reply(messages::error(&msg)),
             }
@@ -554,8 +570,8 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     ctx.prefix
                 )));
             };
-            let target = resolve_path(&cwd, &home, prev.as_deref(), file_arg);
-            match read_text_preview(&target, MAX_CAT_BYTES * 2) {
+            let target = resolve_path(&cwd, &home, prev.as_deref(), file_arg)?;
+            match read_text_preview(&target, MAX_CAT_BYTES * 2, subcmd == "tail") {
                 Ok(text) => {
                     let all: Vec<&str> = text.lines().collect();
                     let slice = if subcmd == "head" {
@@ -578,7 +594,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             }
             let mut created = Vec::new();
             for p in paths {
-                let target = resolve_path(&cwd, &home, prev.as_deref(), p);
+                let target = resolve_path(&cwd, &home, prev.as_deref(), p)?;
                 fs::create_dir_all(&target)?;
                 created.push(format!("> 📁 _{}_", target.display()));
             }
@@ -593,7 +609,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             }
             let mut done = Vec::new();
             for p in &args {
-                let target = resolve_path(&cwd, &home, prev.as_deref(), p);
+                let target = resolve_path(&cwd, &home, prev.as_deref(), p)?;
                 let _ = OpenOptions::new().create(true).write(true).open(&target)?;
                 done.push(format!("> 📄 _{}_", target.display()));
             }
@@ -606,7 +622,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     ctx.prefix
                 )));
             };
-            let target = resolve_path(&cwd, &home, prev.as_deref(), file_arg);
+            let target = resolve_path(&cwd, &home, prev.as_deref(), file_arg)?;
             // Preserve exact content after first filename token (supports quoted filenames with spaces)
             let inline = split_tail_after_first_token(rest_raw);
             let content = if !inline.is_empty() {
@@ -641,12 +657,15 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     ctx.prefix
                 )));
             }
-            let src = resolve_path(&cwd, &home, prev.as_deref(), paths[0]);
-            let mut dst = resolve_path(&cwd, &home, prev.as_deref(), paths[1]);
+            let src = resolve_path(&cwd, &home, prev.as_deref(), paths[0])?;
+            let mut dst = resolve_path(&cwd, &home, prev.as_deref(), paths[1])?;
             if dst.is_dir()
                 && let Some(name) = src.file_name()
             {
-                dst = dst.join(name);
+                dst = confine(dst.join(name), &home)?;
+            }
+            if overlaps(&src, &dst) {
+                return ctx.reply(messages::warn("Ditolak: tujuan sama dengan atau berada di dalam sumber."));
             }
             if let Some(parent) = dst.parent()
                 && !parent.as_os_str().is_empty()
@@ -657,7 +676,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                 if !recursive {
                     return ctx.reply(messages::warn("Gunakan flag _-r_ untuk menyalin direktori."));
                 }
-                let count = copy_dir_recursive(&src, &dst)?;
+                let count = copy_dir_recursive(&src, &dst, &home)?;
                 ctx.reply(messages::ok(&format!(
                     "Direktori disalin ({count} file): _{}_ -> _{}_",
                     src.display(),
@@ -681,16 +700,19 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     ctx.prefix
                 )));
             }
-            let src = resolve_path(&cwd, &home, prev.as_deref(), paths[0]);
-            let mut dst = resolve_path(&cwd, &home, prev.as_deref(), paths[1]);
+            let src = resolve_path(&cwd, &home, prev.as_deref(), paths[0])?;
+            let mut dst = resolve_path(&cwd, &home, prev.as_deref(), paths[1])?;
             if dst.is_dir()
                 && let Some(name) = src.file_name()
             {
-                dst = dst.join(name);
+                dst = confine(dst.join(name), &home)?;
+            }
+            if overlaps(&src, &dst) {
+                return ctx.reply(messages::warn("Ditolak: tujuan sama dengan atau berada di dalam sumber."));
             }
             if let Err(err) = fs::rename(&src, &dst) {
                 if src.is_dir() {
-                    copy_dir_recursive(&src, &dst)?;
+                    copy_dir_recursive(&src, &dst, &home)?;
                     fs::remove_dir_all(&src)?;
                 } else if fs::copy(&src, &dst).is_ok() {
                     fs::remove_file(&src)?;
@@ -717,10 +739,10 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             }
             let mut deleted = Vec::new();
             for p in paths {
-                let target = resolve_path(&cwd, &home, prev.as_deref(), p);
-                if is_dangerous_rm_target(&target, &home) {
+                let target = resolve_path(&cwd, &home, prev.as_deref(), p)?;
+                if target == home {
                     return ctx.reply(messages::warn(&format!(
-                        "Ditolak: _{}_ adalah direktori root/base bot.",
+                        "Ditolak: _{}_ adalah folder utama file manager.",
                         target.display()
                     )));
                 }
@@ -747,7 +769,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     ctx.prefix
                 )));
             };
-            let target = resolve_path(&cwd, &home, prev.as_deref(), p);
+            let target = resolve_path(&cwd, &home, prev.as_deref(), p)?;
             let meta = fs::metadata(&target)?;
             let kind = if meta.is_dir() {
                 "Direktori"
@@ -780,6 +802,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             let path_arg = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
             let target = path_arg
                 .map(|p| resolve_path(&cwd, &home, prev.as_deref(), p))
+                .transpose()?
                 .unwrap_or_else(|| cwd.clone());
             let (bytes, files, dirs) = if target.is_file() {
                 (fs::metadata(&target)?.len(), 1, 0)
@@ -815,6 +838,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             }
             let target = path_arg
                 .map(|p| resolve_path(&cwd, &home, prev.as_deref(), p))
+                .transpose()?
                 .unwrap_or_else(|| cwd.clone());
             let root_label = if path_arg.is_none() {
                 ".".to_owned()
@@ -836,7 +860,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                 }
                 [pat] => (cwd.clone(), pat.to_ascii_lowercase()),
                 [dir, pat, ..] => (
-                    resolve_path(&cwd, &home, prev.as_deref(), dir),
+                    resolve_path(&cwd, &home, prev.as_deref(), dir)?,
                     pat.to_ascii_lowercase(),
                 ),
             };
@@ -883,8 +907,8 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
             if has_incoming_media {
                 let first_exists_as_file = args
                     .first()
-                    .map(|p| resolve_path(&cwd, &home, prev.as_deref(), p).is_file())
-                    .unwrap_or(false);
+                    .and_then(|p| resolve_path(&cwd, &home, prev.as_deref(), p).ok())
+                    .is_some_and(|p| p.is_file());
                 if args.is_empty() || !first_exists_as_file {
                     return save_media_to_dest(
                         ctx,
@@ -902,7 +926,7 @@ fn handle_fm(ctx: &PluginContext) -> BotResult<()> {
                     ctx.prefix, ctx.prefix
                 )));
             };
-            let target = resolve_path(&cwd, &home, prev.as_deref(), p);
+            let target = resolve_path(&cwd, &home, prev.as_deref(), p)?;
             if !target.is_file() {
                 return ctx.reply(messages::error(&format!(
                     "File tidak ditemukan: _{}_",
@@ -951,14 +975,104 @@ mod tests {
         );
     }
 
+    /// A real `data/Doc` in a temp folder, removed when dropped.
+    struct TestDoc(PathBuf);
+    impl TestDoc {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("cel_fm_{}_{name}", std::process::id()));
+            fs::create_dir_all(default_doc_base(&root)).unwrap();
+            Self(root)
+        }
+        fn home(&self) -> PathBuf {
+            default_doc_base(&self.0)
+        }
+    }
+    impl Drop for TestDoc {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn resolves_tilde_dash_and_dotdot() {
-        let cwd = Path::new("/repo/crates/cel-wa");
-        let home = Path::new("/repo");
-        let prev = Path::new("/repo/plugins");
-        assert_eq!(resolve_path(cwd, home, Some(prev), ".."), Path::new("/repo/crates"));
-        assert_eq!(resolve_path(cwd, home, Some(prev), "~/src"), Path::new("/repo/src"));
-        assert_eq!(resolve_path(cwd, home, Some(prev), "-"), Path::new("/repo/plugins"));
+        let doc = TestDoc::new("resolve");
+        let home = doc.home();
+        let cwd = home.join("materi/bab1");
+        let prev = home.join("foto");
+        let resolve = |raw| resolve_path(&cwd, &home, Some(&prev), raw).unwrap();
+        assert_eq!(resolve(".."), home.join("materi"));
+        assert_eq!(resolve("../.."), home);
+        assert_eq!(resolve("~/src"), home.join("src"));
+        assert_eq!(resolve("-"), prev);
+    }
+
+    #[test]
+    fn refuses_paths_outside_doc() {
+        let doc = TestDoc::new("outside");
+        let home = doc.home();
+        let absolute = doc.0.join(".env");
+        let neighbour = doc.0.join("data/Doc2/a.txt");
+        for raw in [
+            "..",
+            "../../.env",
+            "~/../state.json",
+            "sub/../../wa.db",
+            "/etc/passwd",
+            absolute.to_str().unwrap(),
+            neighbour.to_str().unwrap(),
+        ] {
+            assert!(resolve_path(&home, &home, None, raw).is_err(), "{raw}");
+        }
+        assert!(resolve_save_dest(&home, &home, None, Some("../")).is_err());
+    }
+
+    #[test]
+    fn refuses_links_that_lead_outside_doc() {
+        let doc = TestDoc::new("link");
+        let home = doc.home();
+        let outside = doc.0.join("rahasia");
+        fs::create_dir_all(&outside).unwrap();
+        let folder = home.join("isi");
+        fs::create_dir_all(&folder).unwrap();
+        let link = folder.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link.as_os_str(), outside.as_os_str()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(resolve_path(&home, &home, None, "isi/link/a.txt").is_err());
+        assert!(resolve_path(&home, &home, None, "isi/link/baru/b.txt").is_err());
+        assert!(copy_dir_recursive(&folder, &home.join("salinan"), &home).is_err());
+    }
+
+    #[test]
+    fn detects_copying_onto_or_into_itself() {
+        let doc = TestDoc::new("overlap");
+        let a = doc.home().join("a");
+        fs::create_dir_all(&a).unwrap();
+        assert!(overlaps(&a, &a));
+        assert!(overlaps(&a, &a.join("backup")));
+        assert!(!overlaps(&a, &doc.home().join("ab")));
+        assert!(!overlaps(&a.join("x"), &a));
+    }
+
+    #[test]
+    fn tail_reads_the_end_of_a_big_file() {
+        let doc = TestDoc::new("tail");
+        let file = doc.home().join("log.txt");
+        let body: Vec<String> = (0..5000).map(|i| format!("baris {i}")).collect();
+        fs::write(&file, body.join("\n")).unwrap();
+        let text = read_text_preview(&file, 1000, true).unwrap();
+        assert!(text.ends_with("baris 4999"));
+        assert!(text.starts_with("baris "), "partial first line is dropped");
+        assert!(read_text_preview(&file, 1000, false).unwrap().starts_with("baris 0\n"));
     }
 
     #[test]
@@ -969,27 +1083,17 @@ mod tests {
     }
 
     #[test]
-    fn splits_tail_after_quoted_filename_and_guards_rm() {
+    fn splits_tail_after_quoted_filename() {
         assert_eq!(split_tail_after_first_token("\"my note.txt\" hello world"), "hello world");
         assert_eq!(split_tail_after_first_token("note.txt hi"), "hi");
-        assert!(is_dangerous_rm_target(Path::new("/"), Path::new("/data/Doc")));
-        assert!(is_dangerous_rm_target(Path::new("/data/Doc"), Path::new("/data/Doc")));
-        assert!(!is_dangerous_rm_target(Path::new("/data/Doc/a.txt"), Path::new("/data/Doc")));
     }
 
     #[test]
-    fn doc_base_defaults_to_data_doc_and_preserves_subfolder_hint() {
-        let base = default_doc_base(Path::new("/root/celrs"));
-        assert_eq!(base, Path::new("/root/celrs/data/Doc"));
-
-        let saved_dir = resolve_save_dest(&base, &base, None, Some("materi/"));
+    fn save_dest_keeps_the_subfolder_hint() {
+        let doc = TestDoc::new("save");
+        let base = doc.home();
+        let saved_dir = resolve_save_dest(&base, &base, None, Some("materi/")).unwrap();
         assert!(saved_dir.ends_with(std::path::MAIN_SEPARATOR));
         assert!(saved_dir.contains("materi"));
-
-        // Still allows navigating out of data/Doc via .. or absolute paths
-        assert_eq!(
-            resolve_path(&base, &base, None, "../.."),
-            Path::new("/root/celrs")
-        );
     }
 }

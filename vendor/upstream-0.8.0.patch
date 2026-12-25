@@ -1,0 +1,3146 @@
+Perubahan CelRust terhadap versi 0.8.0 asli dari crates.io:
+  wacore, waproto (tidak diubah), whatsapp-rust, whatsapp-rust-sqlite-storage (di sini wa-sqlite-storage)
+File yang tidak ikut disalin (benches, examples, docs, sebagian tests) tidak dicatat.
+
+diff --git a/wa-sqlite-storage/Cargo.lock b/wa-sqlite-storage/Cargo.lock
+index 8cb6801..de05d72 100644
+--- a/wa-sqlite-storage/Cargo.lock
++++ b/wa-sqlite-storage/Cargo.lock
+@@ -865,9 +865,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
+ [[package]]
+ name = "libsqlite3-sys"
+-version = "0.40.0"
++version = "0.37.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
++checksum = "b1f111c8c41e7c61a49cd34e44c7619462967221a6443b0ec299e0ac30cfb9b1"
+ dependencies = [
+  "cc",
+  "pkg-config",
+diff --git a/wa-sqlite-storage/Cargo.toml b/wa-sqlite-storage/Cargo.toml
+index 07facea..f94e4c7 100644
+--- a/wa-sqlite-storage/Cargo.toml
++++ b/wa-sqlite-storage/Cargo.toml
+@@ -15,6 +15,8 @@ rust-version = "1.95"
+ name = "whatsapp-rust-sqlite-storage"
+ version = "0.8.0"
+ authors = ["João Lucas <jlucaso@hotmail.com>"]
++# build.rs milik 0.8 tidak ada di crate registry (build = false); generator
++# wire sudah di-commit sebagai src/wire.generated.rs, jadi tidak dibutuhkan.
+ build = false
+ autolib = false
+ autobins = false
+@@ -34,7 +36,11 @@ ignored = [
+ 
+ [features]
+ bundled-sqlite = ["libsqlite3-sys/bundled"]
+-default = ["bundled-sqlite"]
++# VENDORED: tanpa `bundled-sqlite` — libsql-ffi sudah compile sqlite3.c;
++# diesel resolve simbolnya dari sana. Dua copy = duplicate symbol saat
++# link statis (CI +crt-static). SQLite ter-link = 3.47.0 (libsql) — di
++# bawah 3.54 yang diminta RUSTSEC-2026-0459; cek-nya test-only.
++default = []
+ instance-clock = ["wacore/instance-clock"]
+ js = [
+     "wacore/js",
+@@ -48,14 +54,6 @@ wasm-test = ["js"]
+ name = "whatsapp_rust_sqlite_storage"
+ path = "src/lib.rs"
+ 
+-[[example]]
+-name = "msg_secret_storage"
+-path = "examples/msg_secret_storage.rs"
+-
+-[[example]]
+-name = "per_connection_memory"
+-path = "examples/per_connection_memory.rs"
+-
+ [[test]]
+ name = "appstate_commit_atomicity"
+ path = "tests/appstate_commit_atomicity.rs"
+@@ -84,31 +82,6 @@ path = "tests/tc_token_contract.rs"
+ name = "upgrade_restart"
+ path = "tests/upgrade_restart.rs"
+ 
+-[[bench]]
+-name = "prepared_hot_paths"
+-path = "benches/prepared_hot_paths.rs"
+-harness = false
+-
+-[[bench]]
+-name = "signal_cache_contention"
+-path = "benches/signal_cache_contention.rs"
+-harness = false
+-
+-[[bench]]
+-name = "signal_flush"
+-path = "benches/signal_flush.rs"
+-harness = false
+-
+-[[bench]]
+-name = "store_contention"
+-path = "benches/store_contention.rs"
+-harness = false
+-
+-[[bench]]
+-name = "store_shapes"
+-path = "benches/store_shapes.rs"
+-harness = false
+-
+ [dependencies.async-trait]
+ version = "0.1.91"
+ 
+@@ -126,7 +99,11 @@ features = [
+ default-features = false
+ 
+ [dependencies.libsqlite3-sys]
+-version = "0.40.0"
++# VENDORED: workspace [patch.crates-io] memaksa ke vendor/libsqlite3-sys 0.37
++# (bukan 0.40 upstream). Pemakaian `libsqlite3_sys` di source ini hanya
++# `sqlite3_memory_used()` (test-only, reader_lifecycle_tests) yang sudah ada
++# di binding 0.37.
++version = "0.37"
+ optional = true
+ default-features = false
+ 
+@@ -218,3 +195,6 @@ unused_qualifications = "warn"
+ level = "warn"
+ priority = 0
+ check-cfg = ["cfg(docsrs)"]
++
++# Vendored: keluar dari workspace repo (path dependency via [patch.crates-io]).
++[workspace]
+diff --git b/wa-sqlite-storage/build.rs b/wa-sqlite-storage/build.rs
+new file mode 100644
+index 0000000..20cf0c6
+--- /dev/null
++++ b/wa-sqlite-storage/build.rs
+@@ -0,0 +1,72 @@
++//! Generates Rust types for the on-disk wire format (`src/wire.rs` consumes
++//! them) from the committed descriptor `proto/wire.desc`, compiled once from
++//! `proto/wire.proto`. Reading the descriptor means consumers never need
++//! `protoc`; editing the proto requires regenerating the descriptor via
++//! `scripts/regenerate-wire-desc.sh`.
++
++fn main() -> Result<(), Box<dyn std::error::Error>> {
++    println!("cargo:rerun-if-changed=proto/wire.desc");
++    println!("cargo:rerun-if-changed=proto/wire.proto");
++    println!("cargo:rerun-if-changed=proto/wire.desc.sha256");
++    println!("cargo:rerun-if-changed=build.rs");
++
++    ensure_descriptor_fresh(
++        "proto/wire.proto",
++        "proto/wire.desc",
++        "proto/wire.desc.sha256",
++        "sqlite-storage (wire)",
++        "scripts/regenerate-wire-desc.sh",
++    )?;
++
++    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR must be set by cargo");
++
++    buffa_build::Config::new()
++        .descriptor_set("proto/wire.desc")
++        .files(&["wire.proto"])
++        .preserve_unknown_fields(false)
++        .out_dir(&out_dir)
++        .compile()
++}
++
++/// Fail the build if the committed `.desc` no longer matches its `.proto` (proto
++/// edited without rerunning the regenerate script), so codegen never silently
++/// runs against a stale descriptor — for `wire.proto` that would ship an
++/// incompatible on-disk blob layout.
++fn ensure_descriptor_fresh(
++    proto: &str,
++    desc: &str,
++    sha: &str,
++    label: &str,
++    regen: &str,
++) -> std::io::Result<()> {
++    use sha2::{Digest as _, Sha256};
++
++    let hex = |bytes: &[u8]| -> String {
++        Sha256::digest(bytes)
++            .iter()
++            .map(|b| format!("{b:02x}"))
++            .collect()
++    };
++
++    let (mut want_proto, mut want_desc) = (None, None);
++    for line in std::fs::read_to_string(sha)?.lines() {
++        let mut parts = line.split_whitespace();
++        match (parts.next(), parts.next()) {
++            (Some("proto"), Some(h)) => want_proto = Some(h.to_owned()),
++            (Some("desc"), Some(h)) => want_desc = Some(h.to_owned()),
++            _ => {}
++        }
++    }
++
++    let got_proto = hex(&std::fs::read(proto)?);
++    let got_desc = hex(&std::fs::read(desc)?);
++
++    if want_proto.as_deref() != Some(&got_proto) || want_desc.as_deref() != Some(&got_desc) {
++        return Err(std::io::Error::other(format!(
++            "{label}: {proto}/{desc} do not match {sha}. Run `{regen}` and commit all three. \
++             expected proto {want_proto:?}, desc {want_desc:?}; got proto {got_proto}, desc {got_desc}"
++        )));
++    }
++
++    Ok(())
++}
+diff --git a/wa-sqlite-storage/src/lib.rs b/wa-sqlite-storage/src/lib.rs
+index 17fadc0..40ffbf4 100644
+--- a/wa-sqlite-storage/src/lib.rs
++++ b/wa-sqlite-storage/src/lib.rs
+@@ -15,6 +15,14 @@
+ //! `sqlite-wasm-rs` 0.6.3. Builds using system SQLite must also satisfy this
+ //! minimum; the storage integration test checks the library actually linked.
+ //!
++//! VENDORED (oktz): feature `default = []` — TANPA `bundled-sqlite`, dan
++//! `libsqlite3-sys` menunjuk vendor 0.37 lewat [patch.crates-io] workspace.
++//! sqlite3.c dikompilasi sekali oleh `libsql-ffi`; diesel men-resolve simbol
++//! dari sana. Dua copy = duplicate symbol saat link statis (CI +crt-static).
++//! Konsekuensi: SQLite yang ter-link adalah 3.47.0 (libsql) — di bawah 3.54
++//! yang diminta RUSTSEC-2026-0459; test `sqlite_version` akan gagal jika
++//! dijalankan, cek-nya test-only (lihat tests/sqlite_version.rs).
++//!
+ //! The pre-1.0 constructor/configuration aliases are deliberately removed:
+ //! ```compile_fail
+ //! use whatsapp_rust_sqlite_storage::SqliteStore;
+diff --git a/wa-sqlite-storage/src/sqlite_store.rs b/wa-sqlite-storage/src/sqlite_store.rs
+index 69ca2f3..496a6a5 100644
+--- a/wa-sqlite-storage/src/sqlite_store.rs
++++ b/wa-sqlite-storage/src/sqlite_store.rs
+@@ -1685,7 +1685,14 @@ impl SqliteStore {
+                 // spontaneously drop, so r2d2's per-checkout SELECT 1 liveness probe guards
+                 // nothing — a real failure surfaces on the next query. The shared thread pool
+                 // avoids r2d2's per-pool management threads (see `pool::builder`).
+-                let pool = crate::pool::builder(thread_pool)
++                // Do not refill idle writer connections. A reaper that keeps
++                // re-opening a database whose directory was already removed logs
++                // CANTOPEN forever; the next query opens a connection on demand.
++                #[cfg(not(target_family = "wasm"))]
++                let builder = crate::pool::builder(thread_pool).min_idle(Some(0));
++                #[cfg(target_family = "wasm")]
++                let builder = crate::pool::builder(thread_pool);
++                let pool = builder
+                     .max_size(pool_size)
+                     .test_on_check_out(false)
+                     .connection_customizer(Box::new(options))
+@@ -6066,6 +6073,9 @@ impl DeviceStore for SqliteStore {
+                             .execute(conn)?;
+                     }
+                 }
++                // Release unused SQLite page-cache / scratch heap pages back to
++                // the process allocator (jemalloc) on long-lived connections.
++                let _ = diesel::sql_query("PRAGMA shrink_memory;").execute(conn);
+                 Ok(())
+             })
+         })
+@@ -10839,7 +10849,7 @@ mod tests {
+     }
+ }
+ 
+-#[cfg(all(test, not(target_family = "wasm")))]
++#[cfg(all(test, feature = "libsqlite3-sys", not(target_family = "wasm")))]
+ #[path = "sqlite_store/reader_lifecycle_tests.rs"]
+ mod reader_lifecycle_tests;
+ 
+diff --git a/wacore/src/download.rs b/wacore/src/download.rs
+index 54bea3f..4039d3d 100644
+--- a/wacore/src/download.rs
++++ b/wacore/src/download.rs
+@@ -209,7 +209,9 @@ impl MediaType {
+             MediaType::AppState => "/mms/md-app-state",
+             MediaType::StickerPack => "/mms/sticker-pack",
+             MediaType::StickerPackThumbnail => "/mms/thumbnail-sticker-pack",
+-            MediaType::LinkThumbnail => "/mms/thumbnail-link",
++            // Baileys `MEDIA_PATH_MAP['thumbnail-link'] = '/mms/image'`:
++            // hanya kunci HKDF-nya "Link Thumbnail", path upload tetap image.
++            MediaType::LinkThumbnail => "/mms/image",
+             MediaType::ProductCatalogImage => "/product/image",
+             MediaType::MusicArtwork => "/mms/music-artwork",
+             MediaType::NewsletterMusicArtwork => "/mms/newsletter-music-artwork",
+diff --git a/wacore/src/iq/prekeys.rs b/wacore/src/iq/prekeys.rs
+index bea40de..e037f39 100644
+--- a/wacore/src/iq/prekeys.rs
++++ b/wacore/src/iq/prekeys.rs
+@@ -195,6 +195,145 @@ impl IqSpec for PreKeyFetchSpec {
+     }
+ }
+ 
++/// Identity Keys Wire Format
++/// ```xml
++/// <!-- Request -->
++/// <iq xmlns="encrypt" type="get" to="s.whatsapp.net" id="...">
++///   <identity>
++///     <user jid="100000000000001@lid"/>
++///   </identity>
++/// </iq>
++///
++/// <!-- Response -->
++/// <iq from="s.whatsapp.net" id="..." type="result">
++///   <list>
++///     <user jid="100000000000001@lid">
++///       <type>[1 byte]</type>
++///       <identity>[32-byte identity public key]</identity>
++///     </user>
++///     <user jid="..."><error code="..." text="..."/></user>
++///   </list>
++/// </iq>
++/// ```
++///
++/// What WhatsApp Web sends for a contact whose identity it does not store
++/// yet, before trusting the contact's signed device list
++/// (`WAWebGetIdentityKeysJob.getAndStoreIdentityKeys`, called from
++/// `WAWebAdvSyncDeviceListApi`). It carries no pre-key and consumes none.
++#[derive(Debug, Clone)]
++pub struct IdentityKeysSpec {
++    pub jids: Vec<Jid>,
++}
++
++impl IdentityKeysSpec {
++    pub fn new(jids: Vec<Jid>) -> Self {
++        Self { jids }
++    }
++}
++
++/// One `<user>` of an identity-keys answer.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct IdentityKeyEntry {
++    pub jid: Jid,
++    pub identity: Result<[u8; 32], IdentityKeyUserError>,
++}
++
++/// Why one `<user>` of an otherwise successful identity-keys answer has no key.
++#[derive(Clone, PartialEq, Eq, thiserror::Error)]
++#[non_exhaustive]
++pub enum IdentityKeyUserError {
++    /// The server's per-user `<error>`.
++    #[error("identity key refused for user: code={code}, text={}", wacore_binary::diagnostics::ProtocolText::new(.text))]
++    Server { code: u16, text: String },
++    /// No 32-byte `<identity>` to read; only this user's entry is unusable.
++    #[error("malformed identity for user")]
++    Malformed,
++}
++
++// The server text stays on the typed error, but logs only ever see it as a protocol atom.
++impl std::fmt::Debug for IdentityKeyUserError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Server { code, text } => f
++                .debug_struct("Server")
++                .field("code", code)
++                .field("text", &wacore_binary::diagnostics::ProtocolText::new(text))
++                .finish(),
++            Self::Malformed => f.write_str("Malformed"),
++        }
++    }
++}
++
++impl IdentityKeyUserError {
++    /// A verdict about this contact, unlike throttling (429) or a server fault (5xx).
++    pub fn is_refusal(&self) -> bool {
++        matches!(
++            self,
++            Self::Malformed
++                | Self::Server {
++                    code: 400 | 403 | 404 | 406,
++                    ..
++                }
++        )
++    }
++}
++
++impl IqSpec for IdentityKeysSpec {
++    type Response = Vec<IdentityKeyEntry>;
++    type Error = PreKeyParseError;
++
++    fn build_iq(&self) -> InfoQuery<'static> {
++        let users = self
++            .jids
++            .iter()
++            .map(|jid| NodeBuilder::new("user").attr("jid", jid).build());
++        InfoQuery::get(
++            "encrypt",
++            Jid::new("", Server::Pn),
++            Some(NodeContent::Nodes(vec![
++                NodeBuilder::new("identity").children(users).build(),
++            ])),
++        )
++    }
++
++    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
++        let list = required_child(response, "list")?;
++        let mut entries = Vec::new();
++        for user in list.get_children_by_tag("user") {
++            // A user the answer cannot attribute is left for the caller to miss.
++            let Some(jid) = user.attrs().optional_jid("jid") else {
++                continue;
++            };
++            let identity = if let Some(error) = user.get_optional_child("error") {
++                let mut attrs = error.attrs();
++                Err(IdentityKeyUserError::Server {
++                    code: attrs
++                        .optional_string("code")
++                        .and_then(|code| code.parse().ok())
++                        .unwrap_or(0),
++                    text: attrs
++                        .optional_string("text")
++                        .map(|text| text.into_owned())
++                        .unwrap_or_default(),
++                })
++            } else {
++                match user
++                    .get_optional_child("identity")
++                    .map(|node| node.content.as_ref())
++                {
++                    Some(Some(NodeContentRef::Bytes(bytes))) => {
++                        <[u8; 32]>::try_from(bytes.as_ref())
++                            .map_err(|_| IdentityKeyUserError::Malformed)
++                    }
++                    _ => Err(IdentityKeyUserError::Malformed),
++                }
++            };
++            entries.push(IdentityKeyEntry { jid, identity });
++        }
++        Ok(entries)
++    }
++}
++
+ /// Digest Key Bundle Wire Format
+ /// ```xml
+ /// <!-- Request -->
+@@ -968,6 +1107,132 @@ impl ProtocolNode for PreKeyBundleUserNode {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn identity_keys_spec_asks_identity_without_key_or_reason() {
++        let jid: Jid = "100000000000001@lid".parse().unwrap();
++        let iq = IdentityKeysSpec::new(vec![jid.clone()]).build_iq();
++        assert_eq!(iq.namespace, "encrypt");
++        assert_eq!(iq.query_type, crate::request::InfoQueryType::Get);
++        let Some(NodeContent::Nodes(nodes)) = &iq.content else {
++            panic!("Expected NodeContent::Nodes");
++        };
++        assert_eq!(nodes.len(), 1);
++        assert_eq!(nodes[0].tag, "identity");
++        let users: Vec<_> = nodes[0].get_children_by_tag("user").collect();
++        assert_eq!(users.len(), 1);
++        assert_eq!(users[0].attrs().optional_jid("jid"), Some(jid));
++        assert!(users[0].attrs().optional_string("reason").is_none());
++    }
++
++    #[test]
++    fn identity_keys_spec_reads_keys_and_per_user_errors() {
++        let ok: Jid = "100000000000001@lid".parse().unwrap();
++        let refused: Jid = "100000000000002@lid".parse().unwrap();
++        let response = NodeBuilder::new("iq")
++            .attr("type", "result")
++            .children([NodeBuilder::new("list")
++                .children([
++                    NodeBuilder::new("user")
++                        .attr("jid", &ok)
++                        .children([
++                            NodeBuilder::new("type").bytes(vec![5]).build(),
++                            NodeBuilder::new("identity").bytes(vec![7; 32]).build(),
++                        ])
++                        .build(),
++                    NodeBuilder::new("user")
++                        .attr("jid", &refused)
++                        .children([NodeBuilder::new("error")
++                            .attr("code", "404")
++                            .attr("text", "item-not-found")
++                            .build()])
++                        .build(),
++                ])
++                .build()])
++            .build();
++        let entries = IdentityKeysSpec::new(vec![ok.clone(), refused.clone()])
++            .parse_response(&response.as_node_ref())
++            .unwrap();
++        assert_eq!(
++            entries,
++            vec![
++                IdentityKeyEntry {
++                    jid: ok,
++                    identity: Ok([7; 32]),
++                },
++                IdentityKeyEntry {
++                    jid: refused,
++                    identity: Err(IdentityKeyUserError::Server {
++                        code: 404,
++                        text: "item-not-found".into(),
++                    }),
++                },
++            ]
++        );
++    }
++
++    #[test]
++    fn identity_keys_spec_keeps_a_malformed_identity_to_its_user() {
++        let short: Jid = "100000000000001@lid".parse().unwrap();
++        let ok: Jid = "100000000000002@lid".parse().unwrap();
++        let response = NodeBuilder::new("iq")
++            .attr("type", "result")
++            .children([NodeBuilder::new("list")
++                .children([
++                    NodeBuilder::new("user")
++                        .attr("jid", &short)
++                        .children([NodeBuilder::new("identity").bytes(vec![7; 31]).build()])
++                        .build(),
++                    NodeBuilder::new("user").build(),
++                    NodeBuilder::new("user")
++                        .attr("jid", &ok)
++                        .children([NodeBuilder::new("identity").bytes(vec![9; 32]).build()])
++                        .build(),
++                ])
++                .build()])
++            .build();
++        let entries = IdentityKeysSpec::new(vec![short.clone(), ok.clone()])
++            .parse_response(&response.as_node_ref())
++            .unwrap();
++        let identity = |jid: &Jid| {
++            entries
++                .iter()
++                .find(|entry| entry.jid == *jid)
++                .map(|entry| entry.identity.clone())
++        };
++        assert_eq!(identity(&short), Some(Err(IdentityKeyUserError::Malformed)));
++        assert_eq!(identity(&ok), Some(Ok([9; 32])));
++    }
++
++    #[test]
++    fn identity_key_error_text_is_not_a_log_payload() {
++        let error = IdentityKeyUserError::Server {
++            code: 500,
++            text: "secret detail from the server".into(),
++        };
++        for shown in [error.to_string(), format!("{error:?}")] {
++            assert!(shown.contains("500"), "{shown}");
++            assert!(!shown.contains("secret detail"), "{shown}");
++        }
++        assert!(
++            matches!(&error, IdentityKeyUserError::Server { text, .. } if text == "secret detail from the server")
++        );
++    }
++
++    #[test]
++    fn identity_key_refusals_exclude_throttling_and_server_faults() {
++        let server = |code| IdentityKeyUserError::Server {
++            code,
++            text: String::new(),
++        };
++        assert!(IdentityKeyUserError::Malformed.is_refusal());
++        for code in [400, 403, 404, 406] {
++            assert!(server(code).is_refusal(), "{code}");
++        }
++        for code in [0, 429, 500, 503] {
++            assert!(!server(code).is_refusal(), "{code}");
++        }
++    }
++
+     #[test]
+     fn test_prekey_count_spec_build_iq() {
+         let spec = PreKeyCountSpec::new();
+diff --git a/wacore/src/pair_code.rs b/wacore/src/pair_code.rs
+index d4e7471..229c3e6 100644
+--- a/wacore/src/pair_code.rs
++++ b/wacore/src/pair_code.rs
+@@ -331,15 +331,21 @@ impl PairCodeUtils {
+         Self::encode_crockford(&bytes)
+     }
+ 
++    /// Validates a custom pair code.
++    ///
+     /// Validates a custom pair code.
+     ///
+     /// Returns `true` if the code is exactly 8 characters and all characters
+-    /// are from the Crockford Base32 alphabet.
++    /// are ASCII alphanumeric (`A`-`Z`, `0`-`9`).
++    ///
++    /// Divergence from upstream (0.8.0): upstream membatasi ke alfabet
++    /// Crockford Base32 (tanpa `I`, `O`, `U`; `L` tetap ada). Kode pairing
++    /// `OKTZZLAH` milik bot JS (`oktz-md/src/connection.js:785`) memuat `O`,
++    /// dan server WA menerima apa adanya — batasan Crockford hanya
++    /// konservatif di sisi klien, bukan aturan protokol. Baileys/onigis juga
++    /// menerima `A-Z0-9` penuh.
+     pub fn validate_code(code: &str) -> bool {
+-        code.len() == 8
+-            && code
+-                .bytes()
+-                .all(|b| CROCKFORD_ALPHABET.contains(&b.to_ascii_uppercase()))
++        code.len() == 8 && code.bytes().all(|b| b.is_ascii_alphanumeric())
+     }
+ 
+     /// Encodes 5 bytes to an 8-character Crockford Base32 string.
+@@ -913,10 +919,10 @@ mod tests {
+         assert!(!PairCodeUtils::validate_code("ABC1234"));
+         // Too long
+         assert!(!PairCodeUtils::validate_code("ABCD12345"));
+-        // Contains invalid characters (0, O, I, L)
+-        assert!(!PairCodeUtils::validate_code("ABCD0123")); // 0 is invalid
+-        assert!(!PairCodeUtils::validate_code("ABCDOIJK")); // O is invalid
+-        assert!(!PairCodeUtils::validate_code("ABCDIJKL")); // I and L are invalid
++        // Non-alphanumeric characters
++        assert!(!PairCodeUtils::validate_code("ABCD-123"));
++        assert!(!PairCodeUtils::validate_code("ABCD 123"));
++        assert!(!PairCodeUtils::validate_code("ABCD1!23"));
+     }
+ 
+     #[test]
+diff --git a/wacore/src/send/encrypt.rs b/wacore/src/send/encrypt.rs
+index b183d15..aca0938 100644
+--- a/wacore/src/send/encrypt.rs
++++ b/wacore/src/send/encrypt.rs
+@@ -76,6 +76,7 @@ pub struct SignalStores<'a> {
+     pub identity_store: &'a mut (dyn CloneableIdentityStore + Send + Sync),
+     pub prekey_store: &'a mut (dyn crate::libsignal::protocol::PreKeyStore + Send + Sync),
+     pub signed_prekey_store: &'a (dyn crate::libsignal::protocol::SignedPreKeyStore + Send + Sync),
++    pub failure_hook: Option<std::sync::Arc<dyn SessionFailureHook + Send + Sync>>,
+ }
+ 
+ /// The `<error code>` the server attaches to a device it no longer knows.
+@@ -389,6 +390,7 @@ where
+ ///
+ /// Encrypt the plaintext for one device's Signal session. Shared by the
+ /// single-device fast path and the parallel fan-out so both behave identically.
++#[allow(clippy::too_many_arguments)]
+ async fn encrypt_one_device(
+     plaintext: &[u8],
+     addr: &ProtocolAddress,
+@@ -396,6 +398,7 @@ async fn encrypt_one_device(
+     identity_store: &mut dyn crate::libsignal::protocol::IdentityKeyStore,
+     device_jid: Jid,
+     crypto_provider: Option<std::sync::Arc<dyn crate::libsignal::crypto::SymmetricCryptoProvider>>,
++    failure_hook: Option<std::sync::Arc<dyn SessionFailureHook + Send + Sync>>,
+ ) -> (
+     Jid,
+     Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
+@@ -420,6 +423,9 @@ async fn encrypt_one_device(
+     };
+     match encrypted {
+         Ok(encrypted_payload) => {
++            if let Some(hook) = &failure_hook {
++                hook.on_success(addr);
++            }
+             let (enc_type, is_prekey) = match encrypted_payload.message_type() {
+                 crate::libsignal::protocol::CiphertextMessageType::Whisper => {
+                     (stanza::ENC_TYPE_MSG, false)
+@@ -438,13 +444,18 @@ async fn encrypt_one_device(
+                 })),
+             )
+         }
+-        Err(error) => (
+-            device_jid,
+-            Err(Box::new(DeviceEncryptionError::Encrypt {
+-                address: addr.to_string(),
+-                source: error,
+-            })),
+-        ),
++        Err(error) => {
++            if let Some(hook) = &failure_hook {
++                hook.on_failure(addr).await;
++            }
++            (
++                device_jid,
++                Err(Box::new(DeviceEncryptionError::Encrypt {
++                    address: addr.to_string(),
++                    source: error,
++                })),
++            )
++        }
+     }
+ }
+ 
+@@ -1447,6 +1458,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
+     // device order: WA Web's `phash` (computed both client and server side)
+     // sorts before hashing, as does our `participant_list_hash`.
+     if devices.len() <= INLINE_ENCRYPT_DEVICES {
++        let failure_hook = stores.failure_hook.clone();
+         for (idx, device) in devices.iter().enumerate() {
+             let addr =
+                 encrypt_address_at(&effective_addresses, &encryption_overrides, devices, idx);
+@@ -1457,6 +1469,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
+                 &mut *stores.identity_store,
+                 device.clone(),
+                 runtime.crypto_provider(),
++                failure_hook.clone(),
+             )
+             .await;
+             push_raw_result(
+@@ -1504,6 +1517,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
+             let mut session_store = stores.session_store.clone_box();
+             let crypto_provider = runtime.crypto_provider();
+             let mut identity_store = stores.identity_store.clone_box();
++            let failure_hook = stores.failure_hook.clone();
+ 
+             // The chunk's countable size rides along so a chunk that never
+             // delivers reports exactly how many devices it took down with it,
+@@ -1527,6 +1541,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
+                             &mut *identity_store,
+                             device_jid,
+                             crypto_provider.clone(),
++                            failure_hook.clone(),
+                         )
+                         .await,
+                     );
+diff --git a/wacore/src/send/tests.rs b/wacore/src/send/tests.rs
+index 67cb6c3..bcb11a8 100644
+--- a/wacore/src/send/tests.rs
++++ b/wacore/src/send/tests.rs
+@@ -4411,6 +4411,7 @@ mod mark_full_distribution_list {
+                 identity_store: &mut identities,
+                 prekey_store: &mut prekeys,
+                 signed_prekey_store: &signed_prekeys,
++                failure_hook: None,
+             };
+             let group = GroupRoutingInfo::new(Vec::new(), AddressingMode::Lid);
+             let message = {
+@@ -4498,6 +4499,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut identities,
+             prekey_store: &mut prekeys,
+             signed_prekey_store: &signed_prekeys,
++            failure_hook: None,
+         };
+         let group = GroupRoutingInfo::new(Vec::new(), AddressingMode::Lid);
+         let message = {
+@@ -4608,6 +4610,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut identities,
+             prekey_store: &mut prekeys,
+             signed_prekey_store: &signed_prekeys,
++            failure_hook: None,
+         };
+         let group = GroupRoutingInfo::new(Vec::new(), AddressingMode::Lid);
+         let message = {
+@@ -4684,6 +4687,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+ 
+         // Empty resolver: no LID overrides; B's prekey fetch returns nothing
+@@ -4786,6 +4790,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+ 
+         let resolver = MockSendContextResolver::new();
+@@ -4868,6 +4873,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+ 
+         // Empty resolver: B's prekey fetch returns no bundle at all, which is
+@@ -4957,6 +4963,7 @@ mod mark_full_distribution_list {
+                 identity_store: &mut is,
+                 prekey_store: &mut pks,
+                 signed_prekey_store: &spks,
++                failure_hook: None,
+             };
+             let resolver = MockSendContextResolver::new();
+             let rt = TokioTestRuntime;
+@@ -5075,6 +5082,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+ 
+         let resolver = MockSendContextResolver::new()
+@@ -5172,6 +5180,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+ 
+         let resolver = MockSendContextResolver::new()
+@@ -5253,6 +5262,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+ 
+         // `create_mock_bundle`'s zeroed signature fails X3DH, so `bad` is the
+@@ -5332,6 +5342,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+ 
+         let resolver = MockSendContextResolver::new()
+@@ -5407,6 +5418,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+         ensure_sessions_for_devices(&TokioTestRuntime, &mut stores, resolver, devices)
+             .await
+@@ -5497,6 +5509,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut is,
+             prekey_store: &mut pks,
+             signed_prekey_store: &spks,
++            failure_hook: None,
+         };
+ 
+         // `expect_err` would need SessionPlan: Debug, which it has no other
+@@ -5545,6 +5558,7 @@ mod mark_full_distribution_list {
+             identity_store: &mut identities,
+             prekey_store: &mut prekeys,
+             signed_prekey_store: &signed_prekeys,
++            failure_hook: None,
+         };
+         let resolver = MockSendContextResolver::new();
+ 
+@@ -5668,6 +5682,7 @@ mod mark_full_distribution_list {
+                 identity_store: &mut is,
+                 prekey_store: &mut pks,
+                 signed_prekey_store: &spks,
++                failure_hook: None,
+             };
+ 
+             let mut group_participants = participants.clone();
+@@ -6065,6 +6080,7 @@ mod local_identity_change_on_send {
+             identity_store,
+             prekey_store,
+             signed_prekey_store,
++            failure_hook: None,
+         }
+     }
+ 
+@@ -6235,6 +6251,7 @@ mod local_identity_change_on_send {
+             identity_store: &mut identity_store,
+             prekey_store: &mut prekey_store,
+             signed_prekey_store: &signed_prekey_store,
++            failure_hook: None,
+         };
+         let rt = TokioTestRuntime;
+ 
+@@ -6301,6 +6318,7 @@ mod local_identity_change_on_send {
+             identity_store: &mut identity_store,
+             prekey_store: &mut prekey_store,
+             signed_prekey_store: &signed_prekey_store,
++            failure_hook: None,
+         };
+ 
+         let resolver = MockSendContextResolver::new()
+@@ -7387,6 +7405,7 @@ mod local_identity_change_on_send {
+                 identity_store: &mut identity_store,
+                 prekey_store: &mut prekey_store,
+                 signed_prekey_store: &signed_prekey_store,
++                failure_hook: None,
+             };
+             let resolver = MockSendContextResolver::new()
+                 .with_phone_to_lid(pn.user.as_str(), lid.user.as_str())
+@@ -7711,6 +7730,7 @@ mod warm_group_send_encoding_scale {
+             identity_store: &mut identities,
+             prekey_store: &mut prekeys,
+             signed_prekey_store: &signed_prekeys,
++            failure_hook: None,
+         };
+ 
+         let group_info = GroupRoutingInfo::new(members.clone(), AddressingMode::Pn);
+diff --git a/wacore/src/send.rs b/wacore/src/send.rs
+index d29f899..f799ecc 100644
+--- a/wacore/src/send.rs
++++ b/wacore/src/send.rs
+@@ -9,7 +9,7 @@ use crate::reporting_token::{
+     build_reporting_node, generate_reporting_token, generate_reporting_token_from_encoded,
+     reporting_context_info,
+ };
+-use crate::runtime::{AbortHandle, Runtime};
++use crate::runtime::{AbortHandle, BoxFuture, Runtime};
+ use crate::types::jid::JidExt;
+ use crate::types::jid::make_sender_key_name_for_jid;
+ use crate::types::message::PeerMessageOptions;
+@@ -36,6 +36,14 @@ pub(crate) mod stanza {
+     pub const MSG_TYPE_PAY: &str = "pay";
+ }
+ 
++/// Host hook for per-device encrypt outcomes. The cache-backed adapter counts
++/// failures and drops a session on the second one; test stores use the default
++/// no-op.
++pub trait SessionFailureHook {
++    fn on_failure<'a>(&'a self, address: &'a ProtocolAddress) -> BoxFuture<'a, ()>;
++    fn on_success(&self, _address: &ProtocolAddress) {}
++}
++
+ /// Type-safe `<message type="...">` value for the send-time override.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum StanzaType {
+diff --git a/wacore/src/session_engine/publication.rs b/wacore/src/session_engine/publication.rs
+index 71e716b..9c2076f 100644
+--- a/wacore/src/session_engine/publication.rs
++++ b/wacore/src/session_engine/publication.rs
+@@ -40,6 +40,9 @@ impl<T> PreparedSignal<T> {
+     pub fn begin_commit(self) -> CommittingSignal<T> {
+         CommittingSignal(self.0)
+     }
++    pub fn payload_mut(&mut self) -> &mut T {
++        &mut self.0
++    }
+ }
+ 
+ impl<T> CommittingSignal<T> {
+diff --git a/wacore/src/store/signal_cache.rs b/wacore/src/store/signal_cache.rs
+index 982347a..7fcb6a5 100644
+--- a/wacore/src/store/signal_cache.rs
++++ b/wacore/src/store/signal_cache.rs
+@@ -421,6 +421,7 @@ enum PrekeyProbe {
+     Needed,
+     Durable,
+     Deferred,
++    Orphaned,
+ }
+ 
+ struct FlushRecords<Encoded, Record: ?Sized> {
+@@ -919,6 +920,9 @@ pub struct SignalStoreCache {
+     /// Per-(group, sender) locks serializing each sender-key chain advance.
+     /// Coordination only (like the client session locks): never time-evicted.
+     sender_key_locks: Mutex<HashMap<Arc<str>, Arc<Mutex<()>>>>,
++    /// Consecutive encrypt failures per session address. The second one drops
++    /// the session; a success clears the entry.
++    session_encrypt_failures: SyncMutex<HashMap<String, u8>>,
+     max_entries: usize,
+ }
+ 
+@@ -1442,6 +1446,7 @@ impl SignalStoreCache {
+             sender_keys: Mutex::new(sender_keys),
+             has_pending_sender_key_distributions: AtomicBool::new(false),
+             sender_key_locks: Mutex::new(HashMap::new()),
++            session_encrypt_failures: SyncMutex::new(HashMap::new()),
+             max_entries,
+         }
+     }
+@@ -2012,6 +2017,34 @@ impl SignalStoreCache {
+         state.delete(address.as_str());
+     }
+ 
++    /// Count one failed encrypt. `true` means this is the second consecutive
++    /// failure and the caller should drop the stored session.
++    pub fn note_session_encrypt_failure(&self, address: &ProtocolAddress) -> bool {
++        const MAX_TRACKED: usize = 4096;
++        let mut failures = self
++            .session_encrypt_failures
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        if failures.len() >= MAX_TRACKED && !failures.contains_key(address.as_str()) {
++            failures.clear();
++        }
++        let count = failures.entry(address.as_str().to_string()).or_insert(0);
++        *count = count.saturating_add(1);
++        if *count >= 2 {
++            failures.remove(address.as_str());
++            true
++        } else {
++            false
++        }
++    }
++
++    pub fn clear_session_encrypt_failure(&self, address: &ProtocolAddress) {
++        self.session_encrypt_failures
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .remove(address.as_str());
++    }
++
+     /// Non-destructive existence check; an empty checkout remains absent.
+     ///
+     /// A cold probe reads and decodes the row rather than asking the backend
+@@ -3108,7 +3141,7 @@ impl SignalStoreCache {
+                 *probe = if durable {
+                     PrekeyProbe::Durable
+                 } else {
+-                    PrekeyProbe::Deferred
++                    PrekeyProbe::Orphaned
+                 };
+             }
+         }
+@@ -3119,14 +3152,16 @@ impl SignalStoreCache {
+         // its private key has already been destroyed.
+         let mut state = self.lock_sessions().await;
+         let mut deletable = Vec::new();
++        let mut orphaned = Vec::new();
+         for (id, address, probe) in prekeys {
+-            let durable = match state.prekey_probe(&state.removed_prekeys, id, &address) {
+-                PrekeyProbe::Durable => true,
+-                PrekeyProbe::Deferred => false,
+-                PrekeyProbe::Needed => probe == PrekeyProbe::Durable,
+-            };
+-            if durable {
+-                deletable.push(id);
++            match state.prekey_probe(&state.removed_prekeys, id, &address) {
++                PrekeyProbe::Durable => deletable.push(id),
++                PrekeyProbe::Deferred | PrekeyProbe::Orphaned => {}
++                PrekeyProbe::Needed => match probe {
++                    PrekeyProbe::Durable => deletable.push(id),
++                    PrekeyProbe::Orphaned => orphaned.push(id),
++                    PrekeyProbe::Needed | PrekeyProbe::Deferred => {}
++                },
+             }
+         }
+         if !deletable.is_empty() {
+@@ -3135,6 +3170,12 @@ impl SignalStoreCache {
+                 state.removed_prekeys.remove(&id);
+             }
+         }
++        for id in orphaned {
++            state.removed_prekeys.remove(&id);
++        }
++        if state.removed_prekeys.is_empty() && state.removed_prekeys.capacity() > 32 {
++            state.removed_prekeys.shrink_to_fit();
++        }
+         Ok(())
+     }
+ 
+@@ -10438,4 +10479,17 @@ mod identity_continuity_tests {
+             );
+         }
+     }
++    #[test]
++    fn session_encrypt_failure_counter_drops_on_second_and_resets_on_success() {
++        let cache = SignalStoreCache::new();
++        let address = ProtocolAddress::new("15550001001", 1.into());
++        assert!(!cache.note_session_encrypt_failure(&address));
++        assert!(cache.note_session_encrypt_failure(&address));
++        assert!(
++            !cache.note_session_encrypt_failure(&address),
++            "counter starts over after the drop"
++        );
++        cache.clear_session_encrypt_failure(&address);
++        assert!(!cache.note_session_encrypt_failure(&address));
++    }
+ }
+diff --git a/wacore/src/types/events.rs b/wacore/src/types/events.rs
+index e46c7b4..61a409a 100644
+--- a/wacore/src/types/events.rs
++++ b/wacore/src/types/events.rs
+@@ -735,6 +735,24 @@ impl CoreEventBus {
+         !self.snapshot().handlers.is_empty()
+     }
+ 
++    /// Drop all registered event handlers and clear aggregate interest bits.
++    /// Called on terminal client shutdown so detached raw handlers cannot pin
++    /// `Arc<Client>` cycles in memory.
++    pub fn clear(&self) {
++        let mut guard = self
++            .inner
++            .handlers
++            .write()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        let empty = Arc::new(HandlerSnapshot {
++            handlers: Vec::new(),
++        });
++        let retired = std::mem::replace(&mut *guard, Arc::clone(&empty));
++        self.inner.store_aggregate(&empty);
++        drop(guard);
++        drop(retired);
++    }
++
+     /// Retained handler-table slots. Closure captures and retired snapshots held by an in-flight
+     /// dispatch are intentionally outside this estimate.
+     pub fn memory_stats(&self) -> crate::stats::CollectionStats {
+@@ -1507,6 +1525,11 @@ pub struct InboundMessage {
+     /// threading link, so it surfaces here. Boxed: rare.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub comment_target: Option<Box<wa::MessageKey>>,
++    /// True when this group message was decrypted from a pairwise session
++    /// payload addressed to this account (targeted/SPR copy).
++    #[serde(default)]
++    #[builder(default)]
++    pub group_targeted: bool,
+ }
+ 
+ impl InboundMessage {
+diff --git a/whatsapp-rust/Cargo.toml b/whatsapp-rust/Cargo.toml
+index 597c249..de7d131 100644
+--- a/whatsapp-rust/Cargo.toml
++++ b/whatsapp-rust/Cargo.toml
+@@ -49,7 +49,6 @@ danger-skip-tls-verify = ["whatsapp-rust-tokio-transport?/danger-skip-tls-verify
+ debug-snapshots = ["wacore/debug-snapshots"]
+ default = [
+     "sqlite-storage",
+-    "sqlite-storage-bundled",
+     "tokio-transport",
+     "tokio-runtime",
+     "ureq-client",
+@@ -147,336 +146,7 @@ voip-runtime = [
+ [lib]
+ name = "whatsapp_rust"
+ path = "src/lib.rs"
+-
+-[[example]]
+-name = "alloc_tracking"
+-path = "examples/alloc_tracking.rs"
+-
+-[[example]]
+-name = "benchmark"
+-path = "examples/benchmark.rs"
+-test = true
+-required-features = [
+-    "tokio-runtime",
+-    "tokio-transport",
+-    "ureq-client",
+-]
+-
+-[[example]]
+-name = "connected_idle"
+-path = "examples/connected_idle.rs"
+-test = true
+-required-features = [
+-    "bench-harness",
+-    "sqlite-storage",
+-]
+-
+-[[example]]
+-name = "demo"
+-path = "examples/demo.rs"
+-test = true
+-
+-[[example]]
+-name = "durability_hook"
+-path = "examples/durability_hook.rs"
+-
+-[[example]]
+-name = "lid_pn_footprint"
+-path = "examples/lid_pn_footprint.rs"
+-test = false
+-required-features = ["bench-harness"]
+-
+-[[example]]
+-name = "manual_presence"
+-path = "examples/manual_presence.rs"
+-test = true
+-required-features = [
+-    "sqlite-storage",
+-    "tokio-runtime",
+-    "tokio-transport",
+-    "ureq-client",
+-    "signal",
+-]
+-
+-[[example]]
+-name = "metrics"
+-path = "examples/metrics.rs"
+-required-features = ["metrics"]
+-
+-[[example]]
+-name = "multi_session_metrics"
+-path = "examples/multi_session_metrics.rs"
+-
+-[[example]]
+-name = "observability"
+-path = "examples/observability.rs"
+-required-features = ["tracing"]
+-
+-[[example]]
+-name = "offline_replay_timing"
+-path = "examples/offline_replay_timing.rs"
+-required-features = [
+-    "bench-harness",
+-    "sqlite-storage",
+-]
+-
+-[[example]]
+-name = "receive_footprint"
+-path = "examples/receive_footprint.rs"
+-test = false
+-required-features = ["bench-harness"]
+-
+-[[example]]
+-name = "retry_quarantine"
+-path = "examples/retry_quarantine.rs"
+-
+-[[example]]
+-name = "sqlite_first_dm"
+-path = "examples/sqlite_first_dm.rs"
+-required-features = [
+-    "bench-harness",
+-    "sqlite-storage",
+-]
+-
+-[[test]]
+-name = "ab_prop_watch_coverage"
+-path = "tests/ab_prop_watch_coverage.rs"
+-
+-[[test]]
+-name = "app_state_resync_future_compat"
+-path = "tests/app_state_resync_future_compat.rs"
+-
+-[[test]]
+-name = "async_trait_boxed_future_compat"
+-path = "tests/async_trait_boxed_future_compat.rs"
+-
+-[[test]]
+-name = "client_encapsulation"
+-path = "tests/client_encapsulation.rs"
+-
+-[[test]]
+-name = "client_options"
+-path = "tests/client_options.rs"
+-
+-[[test]]
+-name = "connect_admission"
+-path = "tests/connect_admission.rs"
+-
+-[[test]]
+-name = "connected_idle_lifecycle"
+-path = "tests/connected_idle_lifecycle.rs"
+-required-features = ["bench-harness"]
+-
+-[[test]]
+-name = "creation_errors"
+-path = "tests/creation_errors.rs"
+-
+-[[test]]
+-name = "discrepancy_pocs"
+-path = "tests/discrepancy_pocs.rs"
+-
+-[[test]]
+-name = "download_public_api"
+-path = "tests/download_public_api.rs"
+-
+-[[test]]
+-name = "error_surface"
+-path = "tests/error_surface.rs"
+-
+-[[test]]
+-name = "event_delivery_public"
+-path = "tests/event_delivery_public.rs"
+-required-features = ["bench-harness"]
+-
+-[[test]]
+-name = "event_kind_public_api"
+-path = "tests/event_kind_public_api.rs"
+-
+-[[test]]
+-name = "group_lookup_contract"
+-path = "tests/group_lookup_contract.rs"
+-
+-[[test]]
+-name = "handshake_integration"
+-path = "tests/handshake_integration.rs"
+-
+-[[test]]
+-name = "handshake_span_scope"
+-path = "tests/handshake_span_scope.rs"
+-
+-[[test]]
+-name = "historical_upgrade"
+-path = "tests/historical_upgrade.rs"
+-
+-[[test]]
+-name = "iq_parse_errors"
+-path = "tests/iq_parse_errors.rs"
+-
+-[[test]]
+-name = "label_sublist_public_api"
+-path = "tests/label_sublist_public_api.rs"
+-
+-[[test]]
+-name = "label_timestamp_public_api"
+-path = "tests/label_timestamp_public_api.rs"
+-
+-[[test]]
+-name = "lifecycle_outcomes"
+-path = "tests/lifecycle_outcomes.rs"
+-
+-[[test]]
+-name = "message_references"
+-path = "tests/message_references.rs"
+-
+-[[test]]
+-name = "mex_public_api"
+-path = "tests/mex_public_api.rs"
+-
+-[[test]]
+-name = "mobile_boundary"
+-path = "tests/mobile_boundary.rs"
+-
+-[[test]]
+-name = "newsletter_public_api"
+-path = "tests/newsletter_public_api.rs"
+-
+-[[test]]
+-name = "noise_frame_size_contract"
+-path = "tests/noise_frame_size_contract.rs"
+-
+-[[test]]
+-name = "picture_mutation"
+-path = "tests/picture_mutation.rs"
+-
+-[[test]]
+-name = "profile_picture_lookup"
+-path = "tests/profile_picture_lookup.rs"
+-
+-[[test]]
+-name = "queued_download_memory"
+-path = "tests/queued_download_memory.rs"
+-
+-[[test]]
+-name = "reachout_timelock_public_api"
+-path = "tests/reachout_timelock_public_api.rs"
+-
+-[[test]]
+-name = "report_coverage"
+-path = "tests/report_coverage.rs"
+-
+-[[test]]
+-name = "sans_io_boundary"
+-path = "tests/sans_io_boundary.rs"
+-
+-[[test]]
+-name = "sdk_clock_audit"
+-path = "tests/sdk_clock_audit.rs"
+-
+-[[test]]
+-name = "shutdown_signal"
+-path = "tests/shutdown_signal.rs"
+-
+-[[test]]
+-name = "signal_durability_sqlite"
+-path = "tests/signal_durability_sqlite.rs"
+-
+-[[test]]
+-name = "store_release"
+-path = "tests/store_release.rs"
+-
+-[[test]]
+-name = "subsystem_boundary"
+-path = "tests/subsystem_boundary.rs"
+-
+-[[test]]
+-name = "voip_call_events"
+-path = "tests/voip_call_events.rs"
+-
+-[[test]]
+-name = "voip_call_fixture"
+-path = "tests/voip_call_fixture.rs"
+-
+-[[test]]
+-name = "voip_media_seam"
+-path = "tests/voip_media_seam.rs"
+-
+-[[test]]
+-name = "voip_neutral_consumer"
+-path = "tests/voip_neutral_consumer.rs"
+-
+-[[bench]]
+-name = "appstate_prefetch"
+-path = "benches/appstate_prefetch.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "client_cache_maint"
+-path = "benches/client_cache_maint.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "client_dm_send"
+-path = "benches/client_dm_send.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "client_group_scale"
+-path = "benches/client_group_scale.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "client_group_send"
+-path = "benches/client_group_send.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "client_identity_cache"
+-path = "benches/client_identity_cache.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "client_ping_pong"
+-path = "benches/client_ping_pong.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "client_receive"
+-path = "benches/client_receive.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "client_usync"
+-path = "benches/client_usync.rs"
+-harness = false
+-
+-[[bench]]
+-name = "connected_idle"
+-path = "benches/connected_idle.rs"
+-harness = false
+-required-features = [
+-    "bench-harness",
+-    "sqlite-storage",
+-]
+-
+-[[bench]]
+-name = "inbound_stanza"
+-path = "benches/inbound_stanza.rs"
+-harness = false
+-required-features = ["bench-harness"]
+-
+-[[bench]]
+-name = "jid_keyed_cache"
+-path = "benches/jid_keyed_cache.rs"
+-harness = false
+-required-features = ["bench-harness"]
++doctest = false
+ 
+ [dependencies.async-channel]
+ version = "2.5.0"
+@@ -652,24 +322,11 @@ version = "1.9"
+ features = ["alloc"]
+ default-features = false
+ 
+-[dev-dependencies.aes]
+-version = "0.9.2"
+-
+ [dev-dependencies.anyhow]
+ version = "1.0"
+ features = ["std"]
+ default-features = false
+ 
+-[dev-dependencies.cbc]
+-version = "0.2"
+-features = [
+-    "alloc",
+-    "block-padding",
+-]
+-
+-[dev-dependencies.dhat]
+-version = "0.3"
+-
+ [dev-dependencies.diesel]
+ version = "2.4.0"
+ features = [
+@@ -679,10 +336,6 @@ features = [
+ ]
+ default-features = false
+ 
+-[dev-dependencies.divan]
+-version = "=5.0.2"
+-package = "codspeed-divan-compat"
+-
+ [dev-dependencies.env_logger]
+ version = "0.11"
+ default-features = false
+@@ -692,10 +345,6 @@ version = "5"
+ features = ["std"]
+ default-features = false
+ 
+-[dev-dependencies.hkdf]
+-version = "0.13.0"
+-default-features = false
+-
+ [dev-dependencies.hmac]
+ version = "0.13.0"
+ default-features = false
+@@ -703,19 +352,6 @@ default-features = false
+ [dev-dependencies.http]
+ version = "1"
+ 
+-[dev-dependencies.libc]
+-version = "0.2"
+-
+-[dev-dependencies.metrics-exporter-prometheus]
+-version = "0.18"
+-
+-[dev-dependencies.syn]
+-version = "3.0"
+-features = [
+-    "full",
+-    "visit",
+-]
+-
+ [dev-dependencies.tokio]
+ version = "1.53.1"
+ features = [
+@@ -743,13 +379,6 @@ version = "0.4"
+ features = ["wasm_js"]
+ default-features = false
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.parking_lot]
+-version = "=0.13.0"
+-
+-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.parking_lot_012]
+-version = "=0.12.5"
+-package = "parking_lot"
+-
+ [target.'cfg(target_arch = "wasm32")'.dependencies.send_wrapper]
+ version = "0.6"
+ features = ["futures"]
+@@ -837,3 +466,12 @@ opt-level = "s"
+ 
+ [profile.release.package.whatsapp-rust-ureq-http-client]
+ opt-level = "z"
++
++[dev-dependencies.wacore-noise]
++version = "0.8.0"
++features = ["test-util"]
++
++[dev-dependencies.libsql]
++version = "0.10"
++features = ["core"]
++default-features = false
+diff --git a/whatsapp-rust/src/client/context_impl.rs b/whatsapp-rust/src/client/context_impl.rs
+index 7e818dd..232e1d4 100644
+--- a/whatsapp-rust/src/client/context_impl.rs
++++ b/whatsapp-rust/src/client/context_impl.rs
+@@ -80,7 +80,14 @@ impl SendContextResolver for Client {
+     }
+ 
+     async fn get_lid_for_phone(&self, phone_user: &str) -> Option<wacore_binary::CompactString> {
+-        self.lid_pn_cache.get_current_lid(phone_user).await
++        if let Some(lid) = self.lid_pn_cache.get_current_lid(phone_user).await {
++            return Some(lid);
++        }
++        self.get_lid_pn_entry_by_user(phone_user, false)
++            .await
++            .ok()
++            .flatten()
++            .map(|entry| wacore_binary::CompactString::from(entry.lid.as_ref()))
+     }
+ 
+     fn on_local_identity_change(&self, jid: &Jid) {
+diff --git a/whatsapp-rust/src/client/lifecycle.rs b/whatsapp-rust/src/client/lifecycle.rs
+index 8b7c34f..b74f0a3 100644
+--- a/whatsapp-rust/src/client/lifecycle.rs
++++ b/whatsapp-rust/src/client/lifecycle.rs
+@@ -2047,6 +2047,8 @@ impl Client {
+         let message_secrets = self.msg_secret_buffer.flush().await;
+         #[cfg(feature = "client-lifecycle")]
+         self.shutdown_lifecycle().await;
++        self.clear_presence_subscriptions();
++        self.core.event_bus.clear();
+         ShutdownReport {
+             inbound,
+             outbound,
+@@ -2694,20 +2696,36 @@ impl Client {
+         if self.is_socket_ready() {
+             return Ok(());
+         }
+-        rt_timeout(&*self.runtime, timeout, async {
++        if self.is_permanently_stopped() {
++            return Err(ConnectError::Shutdown);
++        }
++        let shutdown_signal = self.shutdown_notifier.subscribe();
++        let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
++        let wait_ready = async {
+             loop {
+                 let changed = self.socket_ready_notifier.listen();
+                 if self.is_socket_ready() {
+-                    return;
++                    return Ok(());
++                }
++                if self.is_permanently_stopped() {
++                    return Err(ConnectError::Shutdown);
+                 }
+                 changed.await;
+             }
+-        })
+-        .await
+-        .map_err(|_| ConnectError::Timeout {
+-            stage: ConnectStage::Socket,
+-            timeout,
+-        })
++        };
++        let raced = async {
++            futures::pin_mut!(shutdown, wait_ready);
++            match futures::future::select(wait_ready, shutdown).await {
++                futures::future::Either::Left((res, _)) => res,
++                futures::future::Either::Right((_, _)) => Err(ConnectError::Shutdown),
++            }
++        };
++        rt_timeout(&*self.runtime, timeout, raced)
++            .await
++            .map_err(|_| ConnectError::Timeout {
++                stage: ConnectStage::Socket,
++                timeout,
++            })?
+     }
+ 
+     /// A usable socket, not proof of authentication or critical sync readiness.
+@@ -2728,20 +2746,36 @@ impl Client {
+         if self.is_session_ready() {
+             return Ok(());
+         }
+-        rt_timeout(&*self.runtime, timeout, async {
++        if self.is_permanently_stopped() {
++            return Err(ConnectError::Shutdown);
++        }
++        let shutdown_signal = self.shutdown_notifier.subscribe();
++        let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
++        let wait_ready = async {
+             loop {
+                 let changed = self.connected_notifier.listen();
+                 if self.is_session_ready() {
+-                    return;
++                    return Ok(());
++                }
++                if self.is_permanently_stopped() {
++                    return Err(ConnectError::Shutdown);
+                 }
+                 changed.await;
+             }
+-        })
+-        .await
+-        .map_err(|_| ConnectError::Timeout {
+-            stage: ConnectStage::Ready,
+-            timeout,
+-        })
++        };
++        let raced = async {
++            futures::pin_mut!(shutdown, wait_ready);
++            match futures::future::select(wait_ready, shutdown).await {
++                futures::future::Either::Left((res, _)) => res,
++                futures::future::Either::Right((_, _)) => Err(ConnectError::Shutdown),
++            }
++        };
++        rt_timeout(&*self.runtime, timeout, raced)
++            .await
++            .map_err(|_| ConnectError::Timeout {
++                stage: ConnectStage::Ready,
++                timeout,
++            })?
+     }
+ 
+     pub fn is_session_ready(&self) -> bool {
+diff --git a/whatsapp-rust/src/client/node_io.rs b/whatsapp-rust/src/client/node_io.rs
+index ba2ad28..4c85dc8 100644
+--- a/whatsapp-rust/src/client/node_io.rs
++++ b/whatsapp-rust/src/client/node_io.rs
+@@ -2133,7 +2133,18 @@ impl Client {
+         let critical_sync_timeout_handle = timeout_rt.spawn(Box::pin(async move {
+             #[cfg(feature = "bench-harness")]
+             let _startup_task = timeout_startup;
+-            timeout_client.runtime.sleep(Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS)).await;
++            let conn_sig = timeout_client.connection_shutdown_signal();
++            let conn_shutdown = wacore::runtime::wait_for_shutdown(&conn_sig);
++            let sleep = timeout_client
++                .runtime
++                .sleep(Duration::from_secs(CRITICAL_SYNC_TIMEOUT_SECS));
++            futures::pin_mut!(conn_shutdown, sleep);
++            if matches!(
++                futures::future::select(sleep, conn_shutdown).await,
++                futures::future::Either::Right(_)
++            ) {
++                return;
++            }
+             // Check generation — if connection was replaced, this timeout is stale
+             if timeout_client.connection_generation.load(Ordering::SeqCst)
+                 != timeout_generation
+@@ -2174,10 +2185,16 @@ impl Client {
+                 target: "Client/AppState",
+                 "Waiting up to {KEY_SHARE_GRACE_SECS}s for the auto-shared app state key..."
+             );
++            let conn_sig = self.connection_shutdown_signal();
++            let conn_shutdown = wacore::runtime::wait_for_shutdown(&conn_sig);
++            let wait_key = async {
++                futures::pin_mut!(key_share_listener, conn_shutdown);
++                let _ = futures::future::select(key_share_listener, conn_shutdown).await;
++            };
+             let _ = rt_timeout(
+                 &*self.runtime,
+                 Duration::from_secs(KEY_SHARE_GRACE_SECS),
+-                key_share_listener,
++                wait_key,
+             )
+             .await;
+ 
+diff --git a/whatsapp-rust/src/features/groups.rs b/whatsapp-rust/src/features/groups.rs
+index 256aba3..13f2daf 100644
+--- a/whatsapp-rust/src/features/groups.rs
++++ b/whatsapp-rust/src/features/groups.rs
+@@ -1436,6 +1436,21 @@ impl<'a> Groups<'a> {
+             .await
+     }
+ 
++    /// Force a network refresh of the send-oriented routing view and replace
++    /// the cached snapshot.
++    ///
++    /// Repair entry point for a group whose cached metadata went stale: a
++    /// server `ack error="400"` on a group send usually means the cached
++    /// participant set or addressing mode no longer matches the group, and
++    /// only a refresh makes the next attempt encode against the real one.
++    pub async fn refresh_routing_info(
++        &self,
++        jid: &Jid,
++    ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
++        self.routing_info_with_freshness(jid, crate::cache::Freshness::Refresh)
++            .await
++    }
++
+     /// Routing view of a group using the requested cache freshness policy.
+     ///
+     /// A refresh leaves the current snapshot readable while the network request
+diff --git a/whatsapp-rust/src/features/presence.rs b/whatsapp-rust/src/features/presence.rs
+index 5db0586..4d2dc4e 100644
+--- a/whatsapp-rust/src/features/presence.rs
++++ b/whatsapp-rust/src/features/presence.rs
+@@ -208,6 +208,8 @@ impl<'a> Presence<'a> {
+ /// wider than its queue only blocks on it.
+ const RESUBSCRIBE_WINDOW: usize = 8;
+ 
++const MAX_PRESENCE_SUBSCRIPTIONS: usize = 512;
++
+ impl Client {
+     fn lock_presence_subscriptions(
+         &self,
+@@ -218,7 +220,18 @@ impl Client {
+     }
+ 
+     pub(crate) fn track_presence_subscription(&self, jid: Jid) {
+-        self.lock_presence_subscriptions().insert(jid);
++        let mut subs = self.lock_presence_subscriptions();
++        if !subs.contains(&jid)
++            && subs.len() >= MAX_PRESENCE_SUBSCRIPTIONS
++            && let Some(evict) = subs.iter().next().cloned()
++        {
++            subs.remove(&evict);
++        }
++        subs.insert(jid);
++    }
++
++    pub(crate) fn clear_presence_subscriptions(&self) {
++        let _ = std::mem::take(&mut *self.lock_presence_subscriptions());
+     }
+ 
+     pub(crate) fn untrack_presence_subscription(&self, jid: &Jid) {
+diff --git a/whatsapp-rust/src/lib.rs b/whatsapp-rust/src/lib.rs
+index 18c933e..8643d82 100644
+--- a/whatsapp-rust/src/lib.rs
++++ b/whatsapp-rust/src/lib.rs
+@@ -7,6 +7,11 @@
+ // `tracing` + `tracing-pii` paths combine. Raise it (compile-time only).
+ #![recursion_limit = "512"]
+ 
++// Test-only: forces `libsql-ffi` (via `libsql`) to link so its bundled sqlite3
++// C symbols satisfy diesel's `libsqlite3-sys` in this crate's own test binary.
++#[cfg(test)]
++use libsql as _;
++
+ // Test-only allocation instrumentation. Process totals remain available for
+ // diagnostics; scoped guards attribute allocations to the calling thread.
+ #[cfg(test)]
+@@ -581,8 +586,8 @@ pub use wacore::{
+ };
+ pub mod send;
+ pub use send::{
+-    EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendOptions, SendRequest,
+-    SendResult,
++    EditOptions, EditRequest, GroupTargetedMessage, GroupTargetedResult, PinDuration, RevokeType,
++    SendError, SendOptions, SendRequest, SendResult,
+ };
+ pub use wacore::send::StanzaType;
+ pub mod media;
+diff --git a/whatsapp-rust/src/message/dispatch.rs b/whatsapp-rust/src/message/dispatch.rs
+index bdba2f4..65ee48c 100644
+--- a/whatsapp-rust/src/message/dispatch.rs
++++ b/whatsapp-rust/src/message/dispatch.rs
+@@ -370,10 +370,12 @@ impl Client {
+             pre_decrypted,
+             None,
+             (None, None),
++            false,
+         )
+         .await
+     }
+ 
++    #[allow(clippy::too_many_arguments)]
+     pub(super) async fn dispatch_shared_message_with_carrier(
+         self: &Arc<Self>,
+         msg: Arc<wa::Message>,
+@@ -385,9 +387,10 @@ impl Client {
+             Option<raw_pending::DeliveryOrigin>,
+             Option<Arc<live_retention::ReceiptScope>>,
+         ),
++        group_targeted: bool,
+     ) -> InboundCommitState {
+         let item = self
+-            .prepare_shared_inbound_message(msg, info, pre_decrypted)
++            .prepare_shared_inbound_message(msg, info, pre_decrypted, group_targeted)
+             .await;
+         // Newsletters were already transport-acked before the processing permit.
+         if info.source.chat.is_newsletter() {
+@@ -420,6 +423,7 @@ impl Client {
+         msg: Arc<wa::Message>,
+         info: &Arc<MessageInfo>,
+         pre_decrypted: Option<Arc<wa::Message>>,
++        group_targeted: bool,
+     ) -> wacore::types::events::InboundMessage {
+         use wacore::proto_helpers::MessageExt;
+         wacore::telemetry::recv("decrypted");
+@@ -454,6 +458,7 @@ impl Client {
+             .info(Arc::clone(info))
+             .maybe_ephemeral_expiration(ephemeral_expiration)
+             .maybe_comment_target(comment_target)
++            .group_targeted(group_targeted)
+             .build()
+     }
+ 
+@@ -534,7 +539,7 @@ impl Client {
+         self: &Arc<Self>,
+     ) -> async_channel::Sender<(Arc<MessageInfo>, crate::flush_scope::FlushGuard)> {
+         let (tx, rx) =
+-            async_channel::unbounded::<(Arc<MessageInfo>, crate::flush_scope::FlushGuard)>();
++            async_channel::bounded::<(Arc<MessageInfo>, crate::flush_scope::FlushGuard)>(1024);
+         let client = Arc::downgrade(self);
+         self.runtime
+             .spawn(Box::pin(async move {
+diff --git a/whatsapp-rust/src/message/durability.rs b/whatsapp-rust/src/message/durability.rs
+index f23ae56..3da10ff 100644
+--- a/whatsapp-rust/src/message/durability.rs
++++ b/whatsapp-rust/src/message/durability.rs
+@@ -115,6 +115,7 @@ impl Client {
+                     Some(entry.origin),
+                     self.inbound_commit_batch.live_retention.receipt_for(info),
+                 ),
++                false,
+             )
+             .await;
+         matches!(outcome, InboundCommitState::Durable)
+diff --git a/whatsapp-rust/src/message/hosted_adv_tests.rs b/whatsapp-rust/src/message/hosted_adv_tests.rs
+index 593f9bb..b108c93 100644
+--- a/whatsapp-rust/src/message/hosted_adv_tests.rs
++++ b/whatsapp-rust/src/message/hosted_adv_tests.rs
+@@ -263,7 +263,7 @@ async fn hosted_adv_does_not_borrow_paired_trust_from_the_other_addressing_famil
+         let iq = crate::test_utils::decode_sent_iq(&transport, 0).await;
+         let node = iq.get();
+         let requested = node
+-            .get_optional_child("key")
++            .get_optional_child("identity")
+             .unwrap()
+             .get_optional_child("user")
+             .unwrap()
+diff --git a/whatsapp-rust/src/message/live_retention.rs b/whatsapp-rust/src/message/live_retention.rs
+index 2e7cba2..b287ca7 100644
+--- a/whatsapp-rust/src/message/live_retention.rs
++++ b/whatsapp-rust/src/message/live_retention.rs
+@@ -98,6 +98,7 @@ struct RetainedDelivery {
+     message: std::sync::Weak<waproto::whatsapp::Message>,
+     ephemeral_expiration: Option<u32>,
+     comment_target: Option<bytes::Bytes>,
++    group_targeted: bool,
+     carrier: Option<(Option<u32>, bytes::Bytes)>,
+     origin: Option<super::raw_pending::DeliveryOrigin>,
+     retention: Arc<Charge>,
+@@ -116,6 +117,7 @@ impl Clone for RetainedDelivery {
+             message: self.message.clone(),
+             ephemeral_expiration: self.ephemeral_expiration,
+             comment_target: self.comment_target.clone(),
++            group_targeted: self.group_targeted,
+             carrier: self.carrier.clone(),
+             origin: self.origin,
+             retention: Arc::clone(&self.retention),
+@@ -150,6 +152,7 @@ impl RetainedDelivery {
+                 .comment_target
+                 .as_ref()
+                 .map(|key| waproto::codec::message_key_to_vec(key).into()),
++            group_targeted: item.group_targeted,
+             carrier: item.carrier.clone(),
+             origin: item.origin,
+             retention: Arc::clone(charge),
+@@ -177,6 +180,7 @@ impl RetainedDelivery {
+             self.receipt.clone(),
+         )?;
+         item.item.ephemeral_expiration = self.ephemeral_expiration;
++        item.item.group_targeted = self.group_targeted;
+         item.item.comment_target = self
+             .comment_target
+             .as_ref()
+diff --git a/whatsapp-rust/src/message/msg_secret.rs b/whatsapp-rust/src/message/msg_secret.rs
+index e50d51d..f949441 100644
+--- a/whatsapp-rust/src/message/msg_secret.rs
++++ b/whatsapp-rust/src/message/msg_secret.rs
+@@ -873,6 +873,7 @@ impl Client {
+                 }),
+                 None,
+             ),
++            false,
+         )
+         .await;
+     }
+diff --git a/whatsapp-rust/src/message/receive.rs b/whatsapp-rust/src/message/receive.rs
+index c05a800..1e5f261 100644
+--- a/whatsapp-rust/src/message/receive.rs
++++ b/whatsapp-rust/src/message/receive.rs
+@@ -57,6 +57,10 @@ fn push_enc_payload(bucket: &mut Vec<EncPayload>, stanza_enc_count: usize, paylo
+     bucket.push(payload);
+ }
+ 
++fn is_group_targeted_plaintext(info: &MessageInfo, enc_type: &str, skdm_only: bool) -> bool {
++    info.source.is_group && !skdm_only && matches!(enc_type, "msg" | "pkmsg")
++}
++
+ /// A `StdRng` that seeds itself on first draw.
+ ///
+ /// The decrypt loop needs a CSPRNG only on the DH-ratchet step, which most
+@@ -585,15 +589,13 @@ impl Client {
+         // holder of the Arc -- a custom enc handler, a per-node failure event,
+         // the classified message -- then sees the same finished struct, which
+         // finishing the field after the decrypt loop could not promise.
+-        let own_jid = nr
+-            .get_optional_child("participants")
+-            .and_then(|_| self.pn());
++        let own_jids: Vec<Jid> = [self.pn(), self.lid()].into_iter().flatten().collect();
+         // Four inline slots: a fan-out addressed to us carries one `<enc>` per
+         // copy we can read (pkmsg/msg, plus the media-type variants), so the
+         // stanza shapes that actually reach here never spill to the heap.
+         let mut all_enc_nodes: SmallVec<[&NodeRef<'_>; 4]> = SmallVec::new();
+         let mut media_type: Option<crate::types::message::EncMediaType> = None;
+-        for enc_node in message_enc_nodes_for_device(nr, own_jid.as_ref()) {
++        for enc_node in message_enc_nodes_for_device(nr, &own_jids) {
+             // The declared media type belongs to the message, not to a device
+             // copy, so the first `<enc>` carrying one settles it for the whole
+             // stanza and a divergent later value is dropped.
+@@ -746,6 +748,19 @@ impl Client {
+             {
+                 self.spawn_stanza_nack(nr, NackReason::ParsingError, None);
+             }
++            if info.source.is_group
++                && !info.source.is_from_me
++                && nr
++                    .get_optional_child("participants")
++                    .is_some_and(|p| p.get_children_by_tag("to").next().is_some())
++            {
++                self.report_raw_enc_decrypt_failure(
++                    &info,
++                    0,
++                    Some("skmsg"),
++                    EncDecryptFailureReason::MalformedNode,
++                );
++            }
+             return None;
+         }
+ 
+@@ -3635,6 +3650,9 @@ impl Client {
+                                         item: wacore::types::events::InboundMessage::builder()
+                                             .message(decrypted.unwrap_or_else(|| Arc::new(msg)))
+                                             .info(Arc::clone(info))
++                                            .group_targeted(is_group_targeted_plaintext(
++                                                info, enc_type, false,
++                                            ))
+                                             .build(),
+                                         carrier,
+                                         origin: Some(raw_pending::DeliveryOrigin {
+@@ -3703,6 +3721,7 @@ impl Client {
+             // Only messages entering dispatch need an outer message Arc. Avoid
+             // that allocation for SKDM carriers and suppressed resends; dispatch
+             // still carries the event's final handle rather than a Message.
++            let group_targeted = is_group_targeted_plaintext(info, enc_type, skdm_only);
+             let commit_state = self
+                 .dispatch_shared_message_with_carrier(
+                     Arc::new(msg),
+@@ -3717,6 +3736,7 @@ impl Client {
+                         }),
+                         receipt,
+                     ),
++                    group_targeted,
+                 )
+                 .await;
+             let delivered = matches!(commit_state, InboundCommitState::Durable);
+@@ -4601,3 +4621,28 @@ mod adv_tests {
+         client.signal_shutdown_sync();
+     }
+ }
++
++#[cfg(test)]
++mod group_targeted_tests {
++    use super::is_group_targeted_plaintext;
++    use crate::types::message::{MessageInfo, MessageSource};
++
++    fn info(is_group: bool) -> MessageInfo {
++        MessageInfo {
++            source: MessageSource {
++                is_group,
++                ..Default::default()
++            },
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn group_pairwise_user_payload_is_targeted_but_skdm_and_skmsg_are_not() {
++        assert!(is_group_targeted_plaintext(&info(true), "msg", false));
++        assert!(is_group_targeted_plaintext(&info(true), "pkmsg", false));
++        assert!(!is_group_targeted_plaintext(&info(true), "pkmsg", true));
++        assert!(!is_group_targeted_plaintext(&info(true), "skmsg", false));
++        assert!(!is_group_targeted_plaintext(&info(false), "pkmsg", false));
++    }
++}
+diff --git a/whatsapp-rust/src/message/retry.rs b/whatsapp-rust/src/message/retry.rs
+index 26e0b82..75a56b6 100644
+--- a/whatsapp-rust/src/message/retry.rs
++++ b/whatsapp-rust/src/message/retry.rs
+@@ -38,7 +38,11 @@ impl Client {
+             .ok_or(crate::features::RetryRequestError::MissingLocalIdentity)?;
+         let info = wacore::messages::parse_message_info(stanza, own_pn, device.lid.as_ref())
+             .map_err(crate::features::RetryRequestError::InvalidStanza)?;
+-        let max_sender_retry_count = message_enc_nodes_for_device(stanza, Some(own_pn))
++        let own_jids: Vec<Jid> = [device.pn.clone(), device.lid.clone()]
++            .into_iter()
++            .flatten()
++            .collect();
++        let max_sender_retry_count = message_enc_nodes_for_device(stanza, &own_jids)
+             .map(sender_retry_count)
+             .max()
+             .unwrap_or(0);
+diff --git a/whatsapp-rust/src/message/tests.rs b/whatsapp-rust/src/message/tests.rs
+index 8f910a1..62a0ceb 100644
+--- a/whatsapp-rust/src/message/tests.rs
++++ b/whatsapp-rust/src/message/tests.rs
+@@ -7773,11 +7773,28 @@ fn message_enc_selection_includes_only_the_local_device_envelopes() {
+         ])
+         .build();
+     let own_jid: Jid = OWN_JID.parse().expect("local JID");
+-    let counts = message_enc_nodes_for_device(&message.as_node_ref(), Some(&own_jid))
++    let counts = message_enc_nodes_for_device(&message.as_node_ref(), &[own_jid.clone()])
+         .map(sender_retry_count)
+         .collect::<Vec<_>>();
+ 
+     assert_eq!(counts, [1, 2]);
++
++    let own_lid: Jid = "100000000000001:3@lid".parse().expect("local LID");
++    let lid_message = NodeBuilder::new("message")
++        .children([
++            NodeBuilder::new("enc").attr("count", "1").build(),
++            NodeBuilder::new("participants")
++                .children([NodeBuilder::new("to")
++                    .attr("jid", own_lid.to_string())
++                    .children([NodeBuilder::new("enc").attr("count", "3").build()])
++                    .build()])
++                .build(),
++        ])
++        .build();
++    let lid_counts = message_enc_nodes_for_device(&lid_message.as_node_ref(), &[own_jid, own_lid])
++        .map(sender_retry_count)
++        .collect::<Vec<_>>();
++    assert_eq!(lid_counts, [1, 3]);
+ }
+ 
+ #[tokio::test]
+@@ -18474,7 +18491,12 @@ async fn classification_reports_every_enc_it_sets_aside() {
+                 .build(),
+             // 2: a known type with nothing to decrypt.
+             NodeBuilder::new("enc").attr("type", "msg").build(),
+-            // 3: usable, so classification does not bail before reporting.
++            // 3: empty bytes instead of absent content (server re-encoding).
++            NodeBuilder::new("enc")
++                .attr("type", "skmsg")
++                .bytes(Vec::<u8>::new())
++                .build(),
++            // 4: usable, so classification does not bail before reporting.
+             NodeBuilder::new("enc")
+                 .attr("type", "pkmsg")
+                 .bytes(vec![4u8; 8])
+@@ -18489,7 +18511,7 @@ async fn classification_reports_every_enc_it_sets_aside() {
+             .iter()
+             .map(|p| p.enc_index)
+             .collect::<Vec<_>>(),
+-        [3],
++        [4],
+         "the usable enc keeps its stanza position",
+     );
+ 
+@@ -18507,6 +18529,11 @@ async fn classification_reports_every_enc_it_sets_aside() {
+                 Some("msg".to_string()),
+                 EncDecryptFailureReason::MalformedNode
+             ),
++            (
++                3,
++                Some("skmsg".to_string()),
++                EncDecryptFailureReason::MalformedNode
++            ),
+         ],
+     );
+     assert!(
+@@ -18520,6 +18547,36 @@ async fn classification_reports_every_enc_it_sets_aside() {
+     );
+ }
+ 
++#[tokio::test]
++async fn group_participants_without_direct_enc_report_skmsg_marker() {
++    let (client, _transport) = capturing_client("participants_marker").await;
++    let (recorder, _leases) = watch_enc_outcomes(&client);
++    let node = NodeBuilder::new("message")
++        .attr("from", "120363000000000001@g.us")
++        .attr("participant", "5511999998888@s.whatsapp.net")
++        .attr("id", "PARTICIPANTS_MARKER")
++        .attr("type", "text")
++        .children([NodeBuilder::new("participants")
++            .children([NodeBuilder::new("to")
++                .attr("jid", "5511000000002:1@s.whatsapp.net")
++                .children([NodeBuilder::new("enc")
++                    .attr("type", "pkmsg")
++                    .bytes(vec![1u8; 8])
++                    .build()])
++                .build()])
++            .build()])
++        .build();
++    assert!(classified(&client, node).await.is_none());
++    assert_eq!(
++        recorder.failures(),
++        vec![(
++            0,
++            Some("skmsg".to_string()),
++            EncDecryptFailureReason::MalformedNode
++        )]
++    );
++}
++
+ /// A stanza whose every `<enc>` is unusable is transport-acked and classified
+ /// away — and must still report each one. This is the path where nothing
+ /// downstream ever sees the stanza again.
+diff --git a/whatsapp-rust/src/message.rs b/whatsapp-rust/src/message.rs
+index be1efda..3d63ac6 100644
+--- a/whatsapp-rust/src/message.rs
++++ b/whatsapp-rust/src/message.rs
+@@ -47,18 +47,16 @@ fn attr_matches_jid(value: &ValueRef<'_>, jid: &Jid) -> bool {
+ 
+ fn message_enc_nodes_for_device<'node, 'data: 'node>(
+     node: &'node NodeRef<'data>,
+-    own_jid: Option<&'node Jid>,
++    own_jids: &'node [Jid],
+ ) -> impl Iterator<Item = &'node NodeRef<'data>> + 'node {
+     let per_device = node
+         .get_optional_child("participants")
+         .into_iter()
+         .flat_map(|participants| participants.get_children_by_tag("to"))
+         .filter(move |to_node| {
+-            own_jid.is_some_and(|ours| {
+-                to_node
+-                    .get_attr("jid")
+-                    .is_some_and(|value| attr_matches_jid(value, ours))
+-            })
++            to_node
++                .get_attr("jid")
++                .is_some_and(|value| own_jids.iter().any(|ours| attr_matches_jid(value, ours)))
+         })
+         .flat_map(|to_node| to_node.get_children_by_tag("enc"));
+ 
+@@ -98,6 +96,9 @@ impl EncPayload {
+         // One attribute pass: the caller already classified `type`, so only the
+         // remaining attributes are read here, through a single parser.
+         let mut attrs = enc_node.attrs();
++        if ciphertext.is_empty() && enc_type == EncType::SenderKey {
++            return None;
++        }
+         let padding_version = attrs.optional_u64("v").unwrap_or(2) as u8;
+         Some(Self {
+             ciphertext,
+diff --git a/whatsapp-rust/src/pending_device_sync.rs b/whatsapp-rust/src/pending_device_sync.rs
+index 9c94d0f..e974d97 100644
+--- a/whatsapp-rust/src/pending_device_sync.rs
++++ b/whatsapp-rust/src/pending_device_sync.rs
+@@ -66,6 +66,6 @@ impl PendingDeviceSync {
+     }
+ 
+     pub(crate) fn clear(&self) {
+-        self.lock().clear();
++        let _ = std::mem::take(&mut *self.lock());
+     }
+ }
+diff --git a/whatsapp-rust/src/prekeys/adv_bootstrap_tests.rs b/whatsapp-rust/src/prekeys/adv_bootstrap_tests.rs
+index b33566f..1d5b1f3 100644
+--- a/whatsapp-rust/src/prekeys/adv_bootstrap_tests.rs
++++ b/whatsapp-rust/src/prekeys/adv_bootstrap_tests.rs
+@@ -69,7 +69,7 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
+         let iq = decode_sent_iq(&transport, 0).await;
+         let node = iq.get();
+         let requested = node
+-            .get_optional_child("key")
++            .get_optional_child("identity")
+             .unwrap()
+             .get_optional_child("user")
+             .unwrap()
+@@ -335,9 +335,20 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
+         IdentityKey::new(account.public_key),
+     )
+     .unwrap();
+-    let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+-        .unwrap()
+-        .into_node();
++    // The identity query carries no signature; a refused user is the failure.
++    let user = if valid {
++        PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
++            .unwrap()
++            .into_node()
++    } else {
++        NodeBuilder::new("user")
++            .attr("jid", primary)
++            .children([NodeBuilder::new("error")
++                .attr("code", "404")
++                .attr("text", "item-not-found")
++                .build()])
++            .build()
++    };
+     // Exercise the actual IQ correlator, not direct waiter completion.
+     client
+         .process_node(node_to_owned_ref(
+@@ -350,9 +361,9 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
+         .await;
+ }
+ 
+-/// Concurrent callers share both authenticated success and signature failure without a second IQ.
++/// Concurrent callers share both success and a per-user refusal without a second IQ.
+ #[tokio::test]
+-async fn adv_bootstrap_shares_success_and_invalid_signature_without_refetching() {
++async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
+     for valid in [true, false] {
+         let (client, transport) = create_iq_test_client().await;
+         let primary = Jid::pn("12025550170");
+@@ -610,3 +621,93 @@ async fn adv_bootstrap_writer_delays_store_release_after_client_drop() {
+         .unwrap();
+     assert!(dropped.load(Ordering::SeqCst));
+ }
++
++/// A refused contact is a missing primary; throttling or a server fault stays a lookup failure.
++#[tokio::test]
++async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
++    use crate::error::ErrorChainExt;
++    for (code, refusal) in [("404", true), ("429", false), ("500", false)] {
++        let (client, transport) = create_iq_test_client().await;
++        let primary = Jid::lid("100000000000190");
++        let leader = request(&client, primary.with_device(7));
++        let iq = decode_sent_iq(&transport, 0).await;
++        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
++        client
++            .process_node(node_to_owned_ref(
++                &NodeBuilder::new("iq")
++                    .attr("id", id.as_str())
++                    .attr("type", "result")
++                    .children([NodeBuilder::new("list")
++                        .children([NodeBuilder::new("user")
++                            .attr("jid", &primary)
++                            .children([NodeBuilder::new("error")
++                                .attr("code", code)
++                                .attr("text", "test")
++                                .build()])
++                            .build()])
++                        .build()])
++                    .build(),
++            ))
++            .await;
++        let error = leader.await.unwrap().unwrap_err();
++        assert_eq!(
++            error
++                .sources()
++                .any(|cause| cause.is::<AdvPrimaryBundleError>()),
++            refusal,
++            "code {code}: {error}"
++        );
++        assert_eq!(
++            error
++                .sources()
++                .any(|cause| cause.is::<wacore::iq::prekeys::IdentityKeyUserError>()),
++            !refusal,
++            "code {code}: {error}"
++        );
++        client.signal_shutdown_sync();
++    }
++}
++
++/// The bootstrap IQ names one contact: a whole-IQ refusal leaves only it out, throttling does not.
++#[tokio::test]
++async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
++    use crate::error::ErrorChainExt;
++    for (code, backoff, refusal) in [
++        ("400", None, true),
++        ("404", None, true),
++        ("400", Some("30"), false),
++        ("429", None, false),
++        ("503", None, false),
++    ] {
++        let (client, transport) = create_iq_test_client().await;
++        let primary = Jid::lid("100000000000191");
++        let leader = request(&client, primary.with_device(7));
++        let iq = decode_sent_iq(&transport, 0).await;
++        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
++        let mut error = NodeBuilder::new("error")
++            .attr("code", code)
++            .attr("text", "bad-request");
++        if let Some(backoff) = backoff {
++            error = error.attr("backoff", backoff);
++        }
++        client
++            .process_node(node_to_owned_ref(
++                &NodeBuilder::new("iq")
++                    .attr("id", id.as_str())
++                    .attr("type", "error")
++                    .attr("from", "s.whatsapp.net")
++                    .children([error.build()])
++                    .build(),
++            ))
++            .await;
++        let error = leader.await.unwrap().unwrap_err();
++        assert_eq!(
++            error
++                .sources()
++                .any(|cause| cause.is::<AdvPrimaryBundleError>()),
++            refusal,
++            "code {code} backoff {backoff:?}: {error}"
++        );
++        client.signal_shutdown_sync();
++    }
++}
+diff --git a/whatsapp-rust/src/prekeys.rs b/whatsapp-rust/src/prekeys.rs
+index 60359e8..07ffbf0 100644
+--- a/whatsapp-rust/src/prekeys.rs
++++ b/whatsapp-rust/src/prekeys.rs
+@@ -11,7 +11,8 @@ use log;
+ use std::sync::Arc;
+ use std::sync::atomic::Ordering;
+ use wacore::iq::prekeys::{
+-    DigestKeyBundleSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec, PreKeyUploadSpec,
++    DigestKeyBundleSpec, IdentityKeysSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec,
++    PreKeyUploadSpec,
+ };
+ use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle, PublicKey};
+ use wacore::libsignal::store::record_helpers::encode_pre_key_record_to;
+@@ -47,6 +48,7 @@ impl std::fmt::Debug for AdvPrimaryBundleError {
+ pub(crate) enum AdvIdentityQueryError {
+     Iq(Box<crate::request::IqError>),
+     Bundle(Box<AdvPrimaryBundleError>),
++    Identity(Box<wacore::iq::prekeys::IdentityKeyUserError>),
+ }
+ 
+ impl std::fmt::Debug for AdvIdentityQueryError {
+@@ -61,6 +63,7 @@ impl std::fmt::Display for AdvIdentityQueryError {
+         match self {
+             Self::Iq(error) => std::fmt::Display::fmt(error, f),
+             Self::Bundle(error) => std::fmt::Display::fmt(error, f),
++            Self::Identity(error) => std::fmt::Display::fmt(error, f),
+         }
+     }
+ }
+@@ -70,6 +73,7 @@ impl std::error::Error for AdvIdentityQueryError {
+         match self {
+             Self::Iq(error) => Some(error.as_ref()),
+             Self::Bundle(error) => Some(error.as_ref()),
++            Self::Identity(error) => Some(error.as_ref()),
+         }
+     }
+ }
+@@ -630,6 +634,41 @@ impl Client {
+         })
+     }
+ 
++    /// Cold bootstrap asks for the identity alone, as WhatsApp Web does before
++    /// trusting an unknown contact's signed device list. Since 2026-12-07 the
++    /// server answers the old single-primary pre-key fetch for this with 400.
++    async fn query_account_identity_key(
++        &self,
++        primary: &Jid,
++    ) -> Result<[u8; 32], AdvIdentityQueryError> {
++        let entries = match self
++            .execute(IdentityKeysSpec::new(vec![primary.clone()]))
++            .await
++        {
++            Ok(entries) => entries,
++            // The IQ names this one contact, so a whole-IQ refusal is a verdict on
++            // it: since 2026-12-07 the server answers some contacts with 400.
++            // A server-directed backoff is throttling, not a verdict.
++            Err(crate::request::IqError::ServerError {
++                code: 400 | 403 | 404 | 406,
++                backoff: None,
++                ..
++            }) => return Err(AdvPrimaryBundleError::Missing.into()),
++            Err(error) => return Err(error.into()),
++        };
++        let entry = entries
++            .into_iter()
++            .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
++            .ok_or(AdvPrimaryBundleError::Missing)?;
++        match entry.identity {
++            Ok(identity) => Ok(identity),
++            // Group refresh leaves a refused contact out of the fanout; a
++            // throttled or faulted lookup must fail the send instead.
++            Err(error) if error.is_refusal() => Err(AdvPrimaryBundleError::Missing.into()),
++            Err(error) => Err(AdvIdentityQueryError::Identity(Box::new(error))),
++        }
++    }
++
+     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.fetch_pre_keys", level = "debug", skip_all, fields(count = jids.len()), err(Debug)))]
+     pub(crate) async fn fetch_pre_keys(
+         &self,
+@@ -846,7 +885,7 @@ impl Client {
+             return Ok(identity);
+         }
+         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
+-        let key = self.query_adv_account_identity(primary, None).await?;
++        let key = self.query_account_identity_key(primary).await?;
+         drop(query);
+         let address = primary.to_protocol_address();
+         let lock = self.session_lock_for(address.as_str()).await;
+@@ -1499,12 +1538,23 @@ impl Client {
+                     let delay = delay_a.min(MAX_DELAY_SECS);
+                     log::warn!("Pre-key upload failed, retrying in {}s: {:?}", delay, e);
+ 
+-                    self.runtime
+-                        .sleep(std::time::Duration::from_secs(delay))
+-                        .await;
++                    let shutdown_sig = self.shutdown_notifier.subscribe();
++                    let conn_sig = self.connection_shutdown_signal();
++                    let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_sig);
++                    let conn_shutdown = wacore::runtime::wait_for_shutdown(&conn_sig);
++                    let sleep = self.runtime.sleep(std::time::Duration::from_secs(delay));
++                    futures::pin_mut!(shutdown, conn_shutdown, sleep);
++                    let interrupted = matches!(
++                        futures::future::select(
++                            sleep,
++                            futures::future::select(shutdown, conn_shutdown),
++                        )
++                        .await,
++                        futures::future::Either::Right(_)
++                    );
+ 
+-                    // Bail if disconnected during retry wait
+-                    if !self.is_logged_in() {
++                    // Bail if disconnected or shutting down during retry wait
++                    if interrupted || self.is_shutting_down() || !self.is_logged_in() {
+                         wacore::telemetry::prekey_upload("fail");
+                         return Err(PreKeyUploadError::new(
+                             PreKeyUploadErrorKind::ConnectionLost,
+@@ -1844,7 +1894,7 @@ mod tests {
+     }
+ 
+     #[tokio::test]
+-    async fn adv_bootstrap_authenticates_primary_prekeys_before_persisting_trust() {
++    async fn adv_bootstrap_fetches_primary_identity_before_persisting_trust() {
+         use wacore::iq::prekeys::PreKeyBundleUserNode;
+         use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle};
+         use wacore::protocol::ProtocolNode;
+@@ -1910,7 +1960,7 @@ mod tests {
+             assert_eq!(
+                 request
+                     .get()
+-                    .get_optional_child("key")
++                    .get_optional_child("identity")
+                     .unwrap()
+                     .get_optional_child("user")
+                     .unwrap()
+@@ -1939,9 +1989,20 @@ mod tests {
+                 IdentityKey::new(account.public_key),
+             )
+             .unwrap();
+-            let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+-                .unwrap()
+-                .into_node();
++            // The identity query carries no signature; a refused user is the failure.
++            let user = if valid {
++                PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
++                    .unwrap()
++                    .into_node()
++            } else {
++                NodeBuilder::new("user")
++                    .attr("jid", &primary)
++                    .children([NodeBuilder::new("error")
++                        .attr("code", "404")
++                        .attr("text", "item-not-found")
++                        .build()])
++                    .build()
++            };
+             let response = NodeBuilder::new("iq")
+                 .attr("id", id.as_str())
+                 .attr("type", "result")
+diff --git a/whatsapp-rust/src/send/mod.rs b/whatsapp-rust/src/send/mod.rs
+index ab12d20..308f0e9 100644
+--- a/whatsapp-rust/src/send/mod.rs
++++ b/whatsapp-rust/src/send/mod.rs
+@@ -430,6 +430,20 @@ struct SendBranchOutput {
+     dm_unreached: Vec<Jid>,
+ }
+ 
++/// One private payload delivered inside a group-targeted stanza.
++#[derive(Debug, Clone)]
++pub struct GroupTargetedMessage {
++    pub recipient: Jid,
++    pub message: wa::Message,
++}
++
++/// Result of a group-targeted send.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct GroupTargetedResult {
++    pub message_id: crate::MessageId,
++    pub device_count: usize,
++}
++
+ struct GroupBranchRequest<'a> {
+     to: &'a Jid,
+     message: &'a wa::Message,
+@@ -563,6 +577,183 @@ fn validate_extra_stanza_nodes(nodes: &[Node]) -> Result<(), SendError> {
+     Ok(())
+ }
+ 
++fn attach_group_target_nodes(
++    node: &mut Node,
++    mut target_nodes: Vec<Node>,
++    device_identity: Option<Vec<u8>>,
++) -> Result<(), SendError> {
++    if target_nodes.is_empty() {
++        return Ok(());
++    }
++    let Some(NodeContent::Nodes(children)) = node.content.as_mut() else {
++        return Err(SendInternalError::MissingGroupDirectFanout.into());
++    };
++    if let Some(participants) = children
++        .iter_mut()
++        .find(|child| child.tag == "participants")
++    {
++        match participants.content.as_mut() {
++            Some(NodeContent::Nodes(list)) => list.append(&mut target_nodes),
++            _ => participants.content = Some(NodeContent::Nodes(target_nodes)),
++        }
++    } else {
++        children.push(
++            NodeBuilder::new("participants")
++                .children_vec(target_nodes)
++                .build(),
++        );
++    }
++    if let Some(bytes) = device_identity
++        && !children.iter().any(|child| child.tag == "device-identity")
++    {
++        children.push(NodeBuilder::new("device-identity").bytes(bytes).build());
++    }
++    Ok(())
++}
++
++fn group_targeted_fallback_stanza(
++    group: &Jid,
++    request_id: &str,
++    addressing_mode: AddressingMode,
++    target_nodes: Vec<Node>,
++    device_identity: Option<Vec<u8>>,
++) -> Node {
++    let mut children = Vec::with_capacity(3);
++    children.push(
++        NodeBuilder::new("participants")
++            .children_vec(target_nodes)
++            .build(),
++    );
++    if let Some(bytes) = device_identity {
++        children.push(NodeBuilder::new("device-identity").bytes(bytes).build());
++    }
++    children.push(
++        NodeBuilder::new("enc")
++            .attr("v", "2")
++            .attr("type", "skmsg")
++            .build(),
++    );
++    NodeBuilder::new("message")
++        .attr("to", group)
++        .attr("id", request_id)
++        .attr("type", "text")
++        .attr("addressing_mode", addressing_mode.as_str())
++        .children_vec(children)
++        .build()
++}
++
++#[cfg(test)]
++mod targeted_stanza_tests {
++    use super::*;
++
++    #[test]
++    fn fallback_none_stanza_has_skmsg_marker_and_addressing_mode() {
++        let group: Jid = "120363000000000001@g.us".parse().unwrap();
++        let stanza = group_targeted_fallback_stanza(
++            &group,
++            "TARGETED1",
++            AddressingMode::Lid,
++            vec![NodeBuilder::new("to").attr("jid", "1:0@lid").build()],
++            None,
++        );
++        assert_eq!(stanza.tag, "message");
++        assert_eq!(
++            stanza.attrs().optional_string("addressing_mode").as_deref(),
++            Some("lid")
++        );
++        assert_eq!(
++            stanza.attrs().optional_string("type").as_deref(),
++            Some("text")
++        );
++        let marker = stanza.get_optional_child("enc").expect("skmsg marker");
++        assert_eq!(
++            marker.attrs().optional_string("type").as_deref(),
++            Some("skmsg")
++        );
++        assert!(match marker.content.as_ref() {
++            None => true,
++            Some(NodeContent::Bytes(bytes)) => bytes.is_empty(),
++            _ => false,
++        });
++        assert!(stanza.get_optional_child("participants").is_some());
++    }
++
++    #[test]
++    fn attaches_targets_into_existing_participants_and_adds_identity() {
++        let mut node = NodeBuilder::new("message")
++            .children_vec(vec![
++                NodeBuilder::new("enc")
++                    .attr("v", "2")
++                    .attr("type", "skmsg")
++                    .build(),
++                NodeBuilder::new("participants")
++                    .children_vec(vec![
++                        NodeBuilder::new("to")
++                            .attr("jid", "1@s.whatsapp.net")
++                            .build(),
++                    ])
++                    .build(),
++            ])
++            .build();
++        attach_group_target_nodes(
++            &mut node,
++            vec![
++                NodeBuilder::new("to")
++                    .attr("jid", "2@s.whatsapp.net")
++                    .build(),
++            ],
++            Some(vec![9, 8, 7]),
++        )
++        .unwrap();
++        let Some(NodeContent::Nodes(children)) = node.content.as_ref() else {
++            panic!("message children");
++        };
++        let participants = children
++            .iter()
++            .find(|child| child.tag == "participants")
++            .unwrap();
++        let Some(NodeContent::Nodes(list)) = participants.content.as_ref() else {
++            panic!("participant children");
++        };
++        assert_eq!(list.len(), 2);
++        let identity = children
++            .iter()
++            .find(|child| child.tag == "device-identity")
++            .expect("device identity added");
++        assert!(matches!(
++            identity.content.as_ref(),
++            Some(NodeContent::Bytes(_))
++        ));
++    }
++
++    #[test]
++    fn creates_participants_when_absent() {
++        let mut node = NodeBuilder::new("message")
++            .children_vec(vec![
++                NodeBuilder::new("enc")
++                    .attr("v", "2")
++                    .attr("type", "skmsg")
++                    .build(),
++            ])
++            .build();
++        attach_group_target_nodes(
++            &mut node,
++            vec![
++                NodeBuilder::new("to")
++                    .attr("jid", "2@s.whatsapp.net")
++                    .build(),
++            ],
++            None,
++        )
++        .unwrap();
++        let Some(NodeContent::Nodes(children)) = node.content.as_ref() else {
++            panic!("message children");
++        };
++        assert!(children.iter().any(|child| child.tag == "participants"));
++        assert!(!children.iter().any(|child| child.tag == "device-identity"));
++    }
++}
++
+ impl SendBranchOutput {
+     fn stanza_only(node: Node) -> Self {
+         Self {
+@@ -1426,24 +1617,17 @@ fn infer_biz_node(msg: &wa::Message, now_unix_secs: u64) -> Option<Node> {
+     })
+ }
+ 
+-fn build_nested_biz(privacy_mode_ts: &str, flow_name: &str) -> Node {
++fn build_nested_biz(_privacy_mode_ts: &str, flow_name: &str) -> Node {
++    // attrs/quality_control sengaja dihilangkan: memicu banner "layanan aman dari Meta" di klien.
+     NodeBuilder::new("biz")
+-        .attr("actual_actors", "2")
+-        .attr("host_storage", "2")
+-        .attr("privacy_mode_ts", privacy_mode_ts)
+-        .children([
+-            NodeBuilder::new("interactive")
+-                .attr("type", "native_flow")
+-                .attr("v", "1")
+-                .children([NodeBuilder::new("native_flow")
+-                    .attr("v", "9")
+-                    .attr("name", flow_name)
+-                    .build()])
+-                .build(),
+-            NodeBuilder::new("quality_control")
+-                .attr("source_type", "third_party")
+-                .build(),
+-        ])
++        .children([NodeBuilder::new("interactive")
++            .attr("type", "native_flow")
++            .attr("v", "1")
++            .children([NodeBuilder::new("native_flow")
++                .attr("v", "9")
++                .attr("name", flow_name)
++                .build()])
++            .build()])
+         .build()
+ }
+ 
+@@ -1674,6 +1858,272 @@ impl Client {
+         self.send(SendRequest::from_owned(to.into(), wa::Message::text(text)))
+     }
+ 
++    /// Send a group stanza with per-recipient pairwise encrypted payloads.
++    ///
++    /// `fallback` is sender-key encrypted for every group member. Each target
++    /// message is pairwise encrypted only for that member's devices and placed
++    /// under `<participants><to>`. With `fallback: None` the stanza carries no
++    /// group ciphertext, so non-target members have no message body to show.
++    pub async fn send_group_targeted(
++        &self,
++        group: &Jid,
++        fallback: Option<wa::Message>,
++        targets: Vec<GroupTargetedMessage>,
++    ) -> Result<GroupTargetedResult, SendError> {
++        if !group.is_group() {
++            return Err(SendError::InvalidRequest(
++                "group-targeted send requires a group JID".into(),
++            ));
++        }
++        if targets.is_empty() {
++            return Err(SendError::InvalidRequest(
++                "group-targeted send requires at least one recipient".into(),
++            ));
++        }
++
++        let sent_at = SendInstant::from_runtime(&self.runtime);
++        let request_id = self.generate_message_id_at(sent_at.unix_secs_u64());
++        let group_info = self
++            .groups()
++            .routing_info_with_freshness(group, crate::cache::Freshness::CachePreferred)
++            .await?;
++        let is_lid_mode = group_info.addressing_mode == AddressingMode::Lid;
++        let device_snapshot = self.persistence_manager.get_device_snapshot();
++        let account = device_snapshot.account.as_deref();
++        if device_snapshot.pn.is_none() {
++            return Err(SendError::NotLoggedIn);
++        }
++        if device_snapshot.lid.is_none() {
++            return Err(SendInternalError::MissingOwnLidForGroup.into());
++        }
++
++        let mut pending_targets: Vec<(Vec<Jid>, Vec<u8>)> = Vec::with_capacity(targets.len());
++        for target in targets {
++            let Some(member) = group_info
++                .participants
++                .iter()
++                .find(|member| same_group_user(member, &target.recipient, &group_info))
++                .map(Jid::to_non_ad)
++            else {
++                return Err(SendError::InvalidRequest(format!(
++                    "group-targeted recipient {} is not a group member",
++                    target.recipient
++                )));
++            };
++            let query = if is_lid_mode
++                && member.is_lid()
++                && let Some(phone) = group_info.phone_jid_for_lid_user(&member.user)
++            {
++                phone.to_non_ad()
++            } else {
++                member
++            };
++            let mut devices = self
++                .get_group_user_devices_owned(vec![query])
++                .await
++                .map_err(|e| SendError::Internal(Box::new(e)))?
++                .0;
++            if is_lid_mode {
++                devices = devices
++                    .into_iter()
++                    .map(|device| group_info.phone_device_jid_into_lid(device))
++                    .collect();
++            }
++            devices.retain(|device| !device.is_hosted() && device.device != 99);
++            wacore::types::jid::sort_dedup_by_device(&mut devices);
++            if devices.is_empty() {
++                continue;
++            }
++            let plaintext = wacore::messages::MessageUtils::encode_and_pad(&target.message);
++            pending_targets.push((devices, plaintext));
++        }
++        if pending_targets.is_empty() {
++            return Err(SendError::InvalidRequest(
++                "no devices resolved for group-targeted recipients".into(),
++            ));
++        }
++
++        let mut branch = match fallback.as_ref() {
++            Some(fallback) => {
++                let branch = self
++                    .send_group_branch(GroupBranchRequest {
++                        to: group,
++                        message: fallback,
++                        request_id: &request_id,
++                        edit: None,
++                        extra_stanza_nodes: &[],
++                        group_metadata_freshness: crate::cache::Freshness::CachePreferred,
++                        device_freshness: crate::cache::Freshness::CachePreferred,
++                        borrowed_message_id: false,
++                    })
++                    .await?;
++                Some(branch)
++            }
++            None => None,
++        };
++
++        let (target_nodes, device_count, includes_prekey) = {
++            let all_devices: Vec<Jid> = pending_targets
++                .iter()
++                .flat_map(|(devices, _)| devices.iter().cloned())
++                .collect();
++            let mut lock_keys = self.build_session_lock_keys(&all_devices).await;
++            sort_session_lock_keys(&mut lock_keys);
++            let session_guards = self.session_guards_for(&lock_keys).await;
++            let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
++            let mut stores = store_adapter.as_signal_stores();
++
++            let mut target_nodes = Vec::new();
++            let mut includes_prekey = false;
++            let mut device_count = 0usize;
++            for (devices, plaintext) in pending_targets {
++                let result = wacore::send::encrypt_for_devices(
++                    &*self.runtime,
++                    &mut stores,
++                    self,
++                    &devices,
++                    &plaintext,
++                    false,
++                    None,
++                )
++                .await
++                .map_err(|e| SendError::Internal(Box::new(e)))?;
++                includes_prekey |= result.includes_prekey_message;
++                device_count += result.encrypted_devices.len();
++                target_nodes.extend(result.participant_nodes);
++            }
++            (target_nodes, device_count, includes_prekey)
++        };
++        if target_nodes.is_empty() {
++            return Err(SendError::InvalidRequest(
++                "encryption failed for all group-targeted recipients".into(),
++            ));
++        }
++
++        let device_identity = if includes_prekey {
++            wacore::send::needs_device_identity_for_role(
++                true,
++                account,
++                self.sending_identity_role(),
++            )
++            .map_err(|e| SendError::Internal(Box::new(e)))?
++        } else {
++            None
++        };
++
++        if let Some(fallback) = fallback {
++            let send_generation = self
++                .connection_generation
++                .load(std::sync::atomic::Ordering::Acquire);
++            let group_identity = group_repair::GroupIdentitySnapshot::capture(self);
++            let mut branch = branch.take().expect("branch disiapkan untuk fallback");
++            attach_group_target_nodes(branch.node.payload_mut(), target_nodes, device_identity)?;
++            if branch.group_devices.is_some()
++                && self
++                    .connection_generation
++                    .load(std::sync::atomic::Ordering::Acquire)
++                    != send_generation
++            {
++                return Err(SendInternalError::ConnectionChangedDuringGroupPrepare.into());
++            }
++            let SendBranchOutput {
++                node,
++                msg_secret,
++                group_sender_identity,
++                skdm_update,
++                distribution_guard,
++                ack_phash,
++                group_devices,
++                ..
++            } = branch;
++            let pending_stanza = node.begin_commit();
++            let confirmation = self.confirm_signal_state_pre_wire().await?;
++            let stanza = pending_stanza.confirm(confirmation).into_payload();
++            let ack_message_id = if let (Some(phash), Some(devices)) = (ack_phash, group_devices) {
++                let mut waiters = self.response_waiters_guard();
++                let registered_epoch = waiters.current_epoch();
++                waiters.insert(
++                    request_id.clone(),
++                    crate::client::ResponseWaiter::GroupPhash(
++                        crate::client::PhashWaiter {
++                            expected: phash,
++                            jid: group.clone(),
++                            invalidate_group_cache: true,
++                            dm_devices: None,
++                            dm_unreached: Vec::new(),
++                            registered_epoch,
++                        },
++                        group_repair::GroupSendSnapshot {
++                            connection_generation: send_generation,
++                            identity: group_identity,
++                            devices,
++                            message_secret: msg_secret,
++                            addressing_mode: group_sender_identity
++                                .as_ref()
++                                .is_some_and(Jid::is_lid)
++                                .then_some(AddressingMode::Lid)
++                                .unwrap_or(AddressingMode::Pn),
++                        },
++                    ),
++                );
++                Some(request_id.clone())
++            } else {
++                None
++            };
++            if let Err(e) = self.send_node(stanza).await {
++                if let Some(id) = ack_message_id {
++                    self.response_waiters_guard().remove(&id);
++                }
++                return Err(e.into());
++            }
++            if let Some(secret) = msg_secret
++                && let Some(sender) = group_sender_identity
++            {
++                let class = wacore::msg_secret::classify(&fallback, group.is_bot());
++                Box::pin(self.persist_outbound_msg_secret(
++                    group,
++                    &sender,
++                    &request_id,
++                    &secret,
++                    class,
++                    sent_at,
++                ))
++                .await;
++            }
++            if let Some(update) = skdm_update {
++                Box::pin(self.update_sender_key_devices(
++                    &update.to_str,
++                    &update.devices,
++                    update.topology_generation,
++                    Some(&update.group_info),
++                ))
++                .await;
++                for user in &update.stale_users {
++                    Box::pin(self.invalidate_device_cache(user)).await;
++                }
++            }
++            drop(distribution_guard);
++        } else {
++            let stanza = group_targeted_fallback_stanza(
++                group,
++                &request_id,
++                group_info.addressing_mode,
++                target_nodes,
++                device_identity,
++            );
++            let pending =
++                wacore::session_engine::publication::PreparedSignal::new(stanza).begin_commit();
++            let confirmation = self.confirm_signal_state_pre_wire().await?;
++            let stanza = pending.confirm(confirmation).into_payload();
++            self.send_node(stanza).await?;
++        }
++
++        Ok(GroupTargetedResult {
++            message_id: crate::MessageId::try_from(request_id)?,
++            device_count,
++        })
++    }
++
+     /// Forward an existing message to a chat.
+     ///
+     /// Builds a forward-ready copy of `message` (sets `is_forwarded`, bumps the
+@@ -8125,6 +8575,21 @@ mod tests {
+         // FIXED_NOW - BIZ_PRIVACY_MODE_TS_OFFSET = 1_700_000_000 - 77_980_457
+         const EXPECTED_PRIVACY_TS: &str = "1622019543";
+ 
++        #[test]
++        fn nested_biz_tanpa_attrs_dan_quality_control() {
++            let node = build_nested_biz("123", "mixed");
++            assert!(node.attrs.is_empty(), "attrs bisnis memicu banner Meta");
++            let children = match node.content.as_ref() {
++                Some(NodeContent::Nodes(n)) => n,
++                other => panic!("anak biz tak terduga: {other:?}"),
++            };
++            assert_eq!(children.len(), 1, "hanya interactive");
++            assert!(
++                children.iter().all(|c| c.tag != "quality_control"),
++                "quality_control memicu banner Meta"
++            );
++        }
++
+         fn msg_with_native_flow_button(button_name: &str) -> wa::Message {
+             {
+                 let mut proto = wa::Message::default();
+@@ -8171,10 +8636,17 @@ mod tests {
+         }
+ 
+         fn assert_nested_biz(node: &Node, expected_flow_name: &str, ctx: &str) {
+-            assert_biz_common_attrs(node, ctx);
++            assert_eq!(node.tag, "biz", "{ctx}");
+             assert!(
+-                node.attrs().optional_string("native_flow_name").is_none(),
+-                "{ctx}: nested form has no native_flow_name attr"
++                node.attrs.is_empty(),
++                "{ctx}: attrs bisnis memicu banner Meta"
++            );
++            assert!(
++                node.children()
++                    .unwrap_or(&[])
++                    .iter()
++                    .all(|c| c.tag != "quality_control"),
++                "{ctx}: quality_control memicu banner Meta"
+             );
+             let interactive = node
+                 .get_optional_child("interactive")
+@@ -8197,15 +8669,6 @@ mod tests {
+                 expected_flow_name,
+                 "{ctx}"
+             );
+-
+-            let qc = node
+-                .get_optional_child("quality_control")
+-                .unwrap_or_else(|| panic!("{ctx}: missing <quality_control>"));
+-            assert_eq!(
+-                qc.attrs().optional_string("source_type").unwrap().as_ref(),
+-                "third_party",
+-                "{ctx}"
+-            );
+         }
+ 
+         /// Payment-family buttons emit the flat `<biz>` form with
+diff --git a/whatsapp-rust/src/store/signal_adapter.rs b/whatsapp-rust/src/store/signal_adapter.rs
+index 25e10ba..62a1e70 100644
+--- a/whatsapp-rust/src/store/signal_adapter.rs
++++ b/whatsapp-rust/src/store/signal_adapter.rs
+@@ -146,6 +146,38 @@ pub struct SignedPreKeyAdapter(SharedDevice);
+ #[derive(Clone)]
+ pub struct SenderKeyAdapter(SharedDevice);
+ 
++/// Encrypt-failure hook for the session adapter. Two consecutive failures drop
++/// the per-device Signal session so a broken ratchet cannot keep piling up.
++#[derive(Clone)]
++pub struct SessionFailureHookAdapter(SharedDevice);
++
++impl wacore::send::SessionFailureHook for SessionFailureHookAdapter {
++    fn on_failure<'a>(
++        &'a self,
++        address: &'a ProtocolAddress,
++    ) -> wacore::runtime::BoxFuture<'a, ()> {
++        let this = self.clone();
++        let address = address.clone();
++        Box::pin(async move {
++            if !this.0.cache.note_session_encrypt_failure(&address) {
++                return;
++            }
++            this.0.cache.delete_session(&address).await;
++            let backend = this.0.persistence_manager.backend();
++            if let Err(e) = this.0.cache.flush(backend.as_ref()).await {
++                log::warn!(
++                    "deleting failed session {} failed to persist: {e}",
++                    address.as_str()
++                );
++            }
++        })
++    }
++
++    fn on_success(&self, address: &ProtocolAddress) {
++        self.0.cache.clear_session_encrypt_failure(address);
++    }
++}
++
+ impl SenderKeyAdapter {
+     /// Build a standalone sender-key store without constructing the full
+     /// five-store [`SignalProtocolStoreAdapter`]. Used on the SKDM-processing
+@@ -167,6 +199,7 @@ impl SenderKeyAdapter {
+ #[derive(Clone)]
+ pub struct SignalProtocolStoreAdapter {
+     pub session_store: SessionAdapter,
++    pub failure_hook: Arc<SessionFailureHookAdapter>,
+     pub identity_store: IdentityAdapter,
+     pub pre_key_store: PreKeyAdapter,
+     pub signed_pre_key_store: SignedPreKeyAdapter,
+@@ -181,6 +214,7 @@ impl SignalProtocolStoreAdapter {
+         };
+         Self {
+             session_store: SessionAdapter(shared.clone(), None),
++            failure_hook: Arc::new(SessionFailureHookAdapter(shared.clone())),
+             identity_store: IdentityAdapter(shared.clone()),
+             pre_key_store: PreKeyAdapter(shared.clone()),
+             signed_pre_key_store: SignedPreKeyAdapter(shared.clone()),
+@@ -201,6 +235,7 @@ impl SignalProtocolStoreAdapter {
+             prekey_store: &mut self.pre_key_store,
+             signed_prekey_store: &self.signed_pre_key_store,
+             sender_key_store: &mut self.sender_key_store,
++            failure_hook: Some(self.failure_hook.clone()),
+         }
+     }
+ }
+diff --git a/whatsapp-rust/src/usync/ordinary_recovery_tests.rs b/whatsapp-rust/src/usync/ordinary_recovery_tests.rs
+index 50df33e..933c16d 100644
+--- a/whatsapp-rust/src/usync/ordinary_recovery_tests.rs
++++ b/whatsapp-rust/src/usync/ordinary_recovery_tests.rs
+@@ -3694,7 +3694,7 @@ async fn group_refresh_anchor_lookups_overlap_and_keep_the_unavailable_members_d
+             let iq = decode_sent_iq(&transport, frame).await;
+             let node = iq.get();
+             let user = node
+-                .get_optional_child("key")
++                .get_optional_child("identity")
+                 .unwrap()
+                 .get_optional_child("user")
+                 .unwrap()
+diff --git a/whatsapp-rust/src/usync.rs b/whatsapp-rust/src/usync.rs
+index 73340e8..c87c58e 100644
+--- a/whatsapp-rust/src/usync.rs
++++ b/whatsapp-rust/src/usync.rs
+@@ -3512,6 +3512,15 @@ mod tests {
+                 .sources()
+                 .any(|cause| cause.is::<CachedAdvIdentityError>())
+         );
++        let throttled = AdvBootstrapError::Shared(Arc::new(AdvBootstrapError::Query(
++            AdvIdentityQueryError::Identity(Box::new(
++                wacore::iq::prekeys::IdentityKeyUserError::Server {
++                    code: 429,
++                    text: "rate-overlimit".into(),
++                },
++            )),
++        )));
++        assert!(!is_group_identity_rejection(&throttled));
+     }
+ 
+     /// Sign fictitious key-index details with the shared test account.

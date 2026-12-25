@@ -1,5 +1,6 @@
 //! Guards outbound sends during WhatsApp temporary bans (402) and reach-out timelocks (463).
 
+use cel_plugin_api::{BotError, BotResult};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -65,6 +66,15 @@ impl BanState {
             return false;
         }
         true
+    }
+
+    pub fn ensure_may_send(&self, chat: &str) -> BotResult<()> {
+        if self.may_send(chat, Instant::now()) {
+            return Ok(());
+        }
+        Err(BotError::WhatsApp(
+            "pengiriman ditahan sementara oleh guard ban/timelock".to_owned(),
+        ))
     }
 }
 

@@ -1,4 +1,4 @@
-//! Short-TTL group admin cache to eliminate per-message `fetch_metadata` latency.
+//! Group admin cache to eliminate per-message `fetch_metadata` latency.
 
 use cel_core::normalize_digits;
 use cel_router::sanitize_display_text;
@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use whatsapp_rust::prelude::{Client, Jid};
 use whatsapp_rust::wacore_binary::JidExt;
 
-const ROSTER_TTL: Duration = Duration::from_secs(90);
+// shortcut: a missed GroupUpdate leaves admin status stale for up to 1h, shorten if that ever shows up.
+const ROSTER_TTL: Duration = Duration::from_secs(3600);
 const SUBJECT_TTL: Duration = Duration::from_secs(900);
 const MAX_GROUPS: usize = 512;
 

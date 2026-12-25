@@ -2,7 +2,8 @@
 
 use crate::actions::own_numbers;
 use crate::ban::BanState;
-use crate::identity::{self, ResolvedIdentity};
+use crate::downloader::media::send_text_to_all;
+use crate::identity::{self, ResolvedIdentity, notify_targets};
 use crate::roster::RosterCache;
 use crate::throttle::SendThrottle;
 use cel_core::{BotConfig, is_lid_like_jid, normalize_digits, normalize_phone_digits, redact_log};
@@ -15,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use whatsapp_rust::RevokeType;
 use whatsapp_rust::bot::MessageContext;
-use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::wacore::types::message::MessageInfo;
 use whatsapp_rust::waproto::codec::message_compute_size;
@@ -730,16 +730,8 @@ async fn notify_owners(
     chat_jid: &str,
     actions_taken: &[&'static str],
 ) {
-    let mut owners: Vec<String> = cfg.owners.iter().cloned().collect();
-    if owners.is_empty()
-        && let Some(pn) = ctx.client.pn()
-    {
-        let n = normalize_digits(&pn.to_string());
-        if !n.is_empty() {
-            owners.push(n);
-        }
-    }
-    if owners.is_empty() {
+    let targets = notify_targets(None, cfg, &ctx.client);
+    if targets.is_empty() {
         return;
     }
 
@@ -772,23 +764,7 @@ async fn notify_owners(
          > *Tindakan:* {action_str}"
     );
 
-    for num in owners {
-        let owner_str = format!("{num}@s.whatsapp.net");
-        if !ban.may_send(&owner_str, Instant::now()) {
-            continue;
-        }
-        let Ok(owner_jid) = owner_str.parse::<Jid>() else {
-            continue;
-        };
-        throttle.wait(&owner_str).await;
-        let _ = ctx
-            .client
-            .send(whatsapp_rust::SendRequest::new(
-                &owner_jid,
-                wa::Message::text(&alert),
-            ))
-            .await;
-    }
+    send_text_to_all(&ctx.client, throttle, ban, &targets, &alert).await;
 }
 
 pub fn new_runtime() -> Arc<DefenseRuntime> {

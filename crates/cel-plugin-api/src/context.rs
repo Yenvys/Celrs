@@ -7,22 +7,13 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeSnapshot {
     pub wa_db_bytes: Option<u64>,
-    pub lang: &'static str,
     pub no_prefix: bool,
     pub typo_suggest: bool,
     pub anti_call: bool,
     pub auto_read: bool,
     pub spyrvo_global: bool,
-    pub spyrvo_chats: usize,
     pub defense_active: bool,
     pub defense_blocked: u64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct SpyRvoStatus {
-    pub chat_enabled: bool,
-    pub global_enabled: bool,
-    pub active_chats: Vec<String>,
 }
 
 pub trait BotActions: Send + Sync {
@@ -65,14 +56,6 @@ pub trait BotActions: Send + Sync {
     fn extract_view_once(&self) -> BotResult<()> {
         Err(cel_types::BotError::WhatsApp(
             "ekstrak view-once tidak tersedia di konteks ini".to_owned(),
-        ))
-    }
-    fn spyrvo_status(&self, _chat_jid: &str) -> SpyRvoStatus {
-        SpyRvoStatus::default()
-    }
-    fn set_spyrvo_chat(&self, _chat_jid: &str, _enabled: bool) -> BotResult<()> {
-        Err(cel_types::BotError::Store(
-            "pengaturan spyrvo tidak tersedia di konteks ini".to_owned(),
         ))
     }
     fn set_spyrvo_global(&self, _enabled: bool) -> BotResult<()> {
@@ -183,7 +166,7 @@ pub trait BotActions: Send + Sync {
         ))
     }
     fn claude_watch_target(&self) -> String {
-        "120363414081933691@g.us".to_owned()
+        "PC Owner (default)".to_owned()
     }
     fn set_claude_watch_target(&self, _target: Option<String>) -> BotResult<()> {
         Err(cel_types::BotError::Store(

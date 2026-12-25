@@ -165,7 +165,7 @@ pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHi
         X_SEARCH_URL,
     ]);
     let (stdout_buf, stderr_buf, status, timed_out) =
-        cel_core::run_command_with_timeout(cmd, LIGHTPANDA_TIMEOUT)
+        cel_core::run_command_with_timeout(&mut cmd, LIGHTPANDA_TIMEOUT)
             .map_err(|e| BotError::Download(format!("gagal menjalankan lightpanda: {e}")))?;
 
     if timed_out {

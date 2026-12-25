@@ -2,7 +2,7 @@
 
 use crate::ban::BanState;
 use crate::downloader::http::get_bytes;
-use crate::downloader::media::{TempFile, ffmpeg_bin, send_checked};
+use crate::downloader::media::{TOOL_TIMEOUT, TempFile, ffmpeg_bin, run_cli_timeout, send_checked};
 use crate::identity;
 use crate::img_fx::probe_dimensions;
 use crate::media_ops::{
@@ -1433,7 +1433,7 @@ fn render_quote_bubble_webp(
     // Rounded bubble mask + sender name + optional image + body + timestamp
     let mut bubble_chain = format!(
         "[1:v]geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(gt(pow(max(max(18-X,0),max(X-(W-1-18),0)),2)+pow(max(max(18-Y,0),max(Y-(H-1-18),0)),2),324),0,255)'[b0];\
-         [b0]drawtext={font_bold}textfile='{name_path}':fontcolor=0x53bdeb:fontsize=21:x=18:y=14[b1]"
+         [b0]drawtext={font_bold}expansion=none:textfile='{name_path}':fontcolor=0x53bdeb:fontsize=21:x=18:y=14[b1]"
     );
     let mut cur_bubble = "b1".to_owned();
 
@@ -1449,7 +1449,7 @@ fn render_quote_bubble_webp(
 
     if !body_block.is_empty() {
         bubble_chain.push_str(&format!(
-            ";[{cur_bubble}]drawtext={font_reg}textfile='{body_path}':fontcolor=0xe9edef:fontsize=20:line_spacing=6:x=18:y={body_y}[b_txt]"
+            ";[{cur_bubble}]drawtext={font_reg}expansion=none:textfile='{body_path}':fontcolor=0xe9edef:fontsize=20:line_spacing=6:x=18:y={body_y}[b_txt]"
         ));
         cur_bubble = "b_txt".to_owned();
     }
@@ -1499,7 +1499,7 @@ fn render_quote_bubble_webp(
         "-y",
     ]);
 
-    let out = cmd.output()?;
+    let out = run_cli_timeout(&mut cmd, TOOL_TIMEOUT, "ffmpeg")?;
     drop(av_tmp);
     drop(img_tmp);
     let _ = name_h;
@@ -1691,7 +1691,7 @@ fn render_meme_webp(
         std::fs::write(&tf.0, top_wrapped.as_bytes())?;
         let path = ffmpeg_filter_path(&tf.0);
         vf_parts.push(format!(
-            "drawtext={impact_font}textfile='{path}':fontcolor=white:fontsize={font_size}:\
+            "drawtext={impact_font}expansion=none:textfile='{path}':fontcolor=white:fontsize={font_size}:\
              borderw=4:bordercolor=black:line_spacing=4:x=(w-text_w)/2:y=16"
         ));
         top_tmp = Some(tf);
@@ -1702,7 +1702,7 @@ fn render_meme_webp(
         std::fs::write(&tf.0, bot_wrapped.as_bytes())?;
         let path = ffmpeg_filter_path(&tf.0);
         vf_parts.push(format!(
-            "drawtext={impact_font}textfile='{path}':fontcolor=white:fontsize={font_size}:\
+            "drawtext={impact_font}expansion=none:textfile='{path}':fontcolor=white:fontsize={font_size}:\
              borderw=4:bordercolor=black:line_spacing=4:x=(w-text_w)/2:y=h-text_h-16"
         ));
         bot_tmp = Some(tf);
@@ -2015,6 +2015,23 @@ pub async fn crop_media_and_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticker_text_may_contain_a_percent_sign() {
+        if ffmpeg_bin().is_none() {
+            return;
+        }
+        let text = "diskon 50% besok %{pts}";
+        let quote = render_quote_bubble_webp(text, text, "10:00", None, None, false).unwrap();
+        let photo = IncomingMedia {
+            bytes: quote,
+            kind: SourceKind::Sticker,
+            mime: "image/webp".to_owned(),
+            filename: "sticker.webp".to_owned(),
+            is_animated: false,
+        };
+        render_meme_webp(&photo, Some(text), Some(text), false).unwrap();
+    }
 
     #[test]
     fn parse_meme_split_handles_two_and_one_part() {

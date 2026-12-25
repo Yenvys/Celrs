@@ -2,6 +2,8 @@ use crate::actions::WaBotActions;
 use crate::ban::BanState;
 use crate::dedup::InboundDedup;
 use crate::defender;
+use crate::downloader::media::send_text_to_all;
+use crate::identity::notify_targets;
 use crate::retry_quarantine;
 use crate::roster::RosterCache;
 use crate::serializer::build_incoming;
@@ -10,7 +12,7 @@ use crate::threads_watch;
 use crate::throttle::SendThrottle;
 use crate::view_once;
 use crate::x_watch;
-use cel_core::{BotConfig, LoginMethod, collect_stats, normalize_phone_digits, redact_log, unix_now_secs as now_secs};
+use cel_core::{BotConfig, LoginMethod, collect_stats, redact_log, unix_now_secs as now_secs};
 use cel_store::RuntimeState;
 use cel_types::{LogoutReason, ShutdownReason};
 use std::collections::HashMap;
@@ -31,7 +33,6 @@ const WATCHDOG_COOLDOWN_SECS: u64 = 1800;
 const CLAUDE_WATCH_DEFAULT_INTERVAL_SECS: u64 = 90;
 const CLAUDE_WATCH_JITTER_MAX_SECS: u64 = 15;
 const CLAUDE_WATCH_MAX_AGE_SECS: i64 = 3600;
-pub const CLAUDE_WATCH_TARGET_JID: &str = "120363414081933691@g.us";
 const TC_RETENTION_SECS: i64 = 7 * 86_400;
 
 fn prune_stale_temp_files(max_age: Duration) -> usize {
@@ -141,7 +142,9 @@ fn recent_ssh_accepted() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
         let out = std::process::Command::new("journalctl")
-            .args(["-u", "ssh", "-n", "15", "--since", "5 minutes ago", "--no-pager", "-o", "short-iso"])
+            // No `-n`: failed guesses would push the one successful login out of the last lines.
+            // One minute more than the interval, so nothing falls between two checks.
+            .args(["-u", "ssh", "--since", "6 minutes ago", "--no-pager", "-o", "short-iso"])
             .output();
         if let Ok(o) = out
             && o.status.success()
@@ -243,37 +246,9 @@ fn spawn_vps_watchdog(
                 continue;
             }
 
-            let mut owners: Vec<String> = cfg
-                .owners
-                .iter()
-                .map(|n| normalize_phone_digits(n))
-                .filter(|n| !n.is_empty())
-                .collect();
-            if owners.is_empty()
-                && let Some(pn) = client.pn()
-            {
-                let n = normalize_phone_digits(&pn.to_string());
-                if !n.is_empty() {
-                    owners.push(n);
-                }
-            }
-            if owners.is_empty() {
-                continue;
-            }
-
             let text = format!("⚠️ *VPS WATCHDOG ALERT*\n{}", lines.join("\n"));
-            for num in owners {
-                let owner_str = format!("{num}@s.whatsapp.net");
-                if !ban.may_send(&owner_str, Instant::now()) {
-                    continue;
-                }
-                if let Ok(jid) = owner_str.parse::<Jid>() {
-                    throttle.wait(&owner_str).await;
-                    let _ = client
-                        .send(whatsapp_rust::SendRequest::new(&jid, wa::Message::text(&text)))
-                        .await;
-                }
-            }
+            let targets = notify_targets(None, &cfg, &client);
+            send_text_to_all(&client, &throttle, &ban, &targets, &text).await;
         }
     })
 }
@@ -484,35 +459,11 @@ fn spawn_claude_watcher(
             }
             let text = format!("*CLAUDE REFERRAL UPDATE*\n{}", blocks.join("\n>\n"));
 
-            let target_str = state
-                .claude_watch_target()
-                .unwrap_or_else(|| CLAUDE_WATCH_TARGET_JID.to_owned());
-
-            if !ban.may_send(&target_str, Instant::now()) {
-                tracing::warn!(target = %redact_log(&target_str), "claude_watch kirim ditahan guard ban/timelock");
-                continue;
-            }
-            let Ok(jid) = target_str.parse::<Jid>() else {
-                tracing::warn!(target = %redact_log(&target_str), "claude_watch JID target tidak valid");
-                continue;
-            };
-            throttle.wait(&target_str).await;
-            match client
-                .send(whatsapp_rust::SendRequest::new(&jid, wa::Message::text(&text)))
-                .await
-            {
-                Ok(_) => {
-                    tracing::info!(
-                        target = %redact_log(&target_str),
-                        count = sent_urls.len(),
-                        "claude_watch berhasil kirim notif referral"
-                    );
-                    if let Err(err) = state.mark_claude_referrals_seen(&sent_urls) {
-                        tracing::warn!(error = %err, "gagal menyimpan state claude_watch");
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(target = %redact_log(&target_str), error = %err, "gagal kirim notif claude_watch");
+            let targets = notify_targets(state.claude_watch_target(), &cfg, &client);
+            if send_text_to_all(&client, &throttle, &ban, &targets, &text).await {
+                tracing::info!(count = sent_urls.len(), "claude_watch berhasil kirim notif referral");
+                if let Err(err) = state.mark_claude_referrals_seen(&sent_urls) {
+                    tracing::warn!(error = %err, "gagal menyimpan state claude_watch");
                 }
             }
         }
@@ -695,7 +646,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                             );
                             tracing::warn!(
                                 id = %u.info.id,
-                                chat = %chat_label,
+                                chat = %redact_log(&chat_label),
                                 "server WA mengirim stub <unavailable type='view_once'> tanpa mediaKey"
                             );
                         }

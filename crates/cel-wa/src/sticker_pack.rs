@@ -5,7 +5,7 @@
 //! into one native WhatsApp `StickerPackMessage`.
 
 use crate::ban::BanState;
-use crate::downloader::media::{TempFile, ffmpeg_bin, send_checked};
+use crate::downloader::media::{TOOL_TIMEOUT, TempFile, ffmpeg_bin, run_cli_timeout, send_checked};
 use crate::media_ops::{IncomingMedia, SourceKind, ext_from_mime};
 use crate::sticker::{
     encode_sticker_webp_opts, inject_webp_exif, parse_sticker_opts,
@@ -213,10 +213,7 @@ fn encode_pack_thumb(first_sticker_webp: &[u8], as_webp: bool) -> BotResult<Vec<
     } else {
         cmd.args(["-q:v", "4"]);
     }
-    let out = cmd
-        .arg(&out_tmp.0)
-        .output()
-        .map_err(|e| BotError::PluginExec(format!("ffmpeg thumbnail pack gagal: {e}")))?;
+    let out = run_cli_timeout(cmd.arg(&out_tmp.0), TOOL_TIMEOUT, "ffmpeg thumbnail pack")?;
     if !out.status.success() {
         return Err(BotError::PluginExec(
             String::from_utf8_lossy(&out.stderr).trim().to_owned(),

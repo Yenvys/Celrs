@@ -12,7 +12,7 @@ pub struct ParsedCommand {
 }
 
 pub fn parse_command(body: &str, prefixes: &[String]) -> Result<ParsedCommand, SkipReason> {
-    parse_command_with_options(body, prefixes, false)
+    parse_command_with_options(body, prefixes, false, false)
 }
 
 fn parse_sigil_command(rest: &str, prefix: String, used_prefix: bool) -> Option<ParsedCommand> {
@@ -30,10 +30,13 @@ fn parse_sigil_command(rest: &str, prefix: String, used_prefix: bool) -> Option<
     })
 }
 
+/// `bare_sigil` lets `>`, `$` and `~` work without a prefix. Those characters also start ordinary
+/// text (quotes, prices, strikethrough), so callers allow it only where nobody writes such text.
 pub fn parse_command_with_options(
     body: &str,
     prefixes: &[String],
     no_prefix: bool,
+    bare_sigil: bool,
 ) -> Result<ParsedCommand, SkipReason> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -65,8 +68,9 @@ pub fn parse_command_with_options(
         });
     }
 
-    // Direct `>` (eval), `$` (exec), and `~` (vps) shortcuts work even without the configured prefix.
-    if let Some(sigil) = parse_sigil_command(trimmed, String::new(), false) {
+    if bare_sigil
+        && let Some(sigil) = parse_sigil_command(trimmed, String::new(), false)
+    {
         return Ok(sigil);
     }
 

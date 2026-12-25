@@ -1,6 +1,7 @@
 use crate::ban::BanState;
 use crate::defender::DefenseRuntime;
 use crate::downloader;
+use crate::downloader::media::{send_checked, send_guarded};
 use crate::media_ops;
 use crate::session_cleanup;
 use crate::sticker;
@@ -9,15 +10,15 @@ use crate::view_once;
 use cel_core::{BotConfig, normalize_digits};
 use cel_plugin_api::{
     BotActions, BotError, BotMode, BotResult, DefenseConfig, DefenseStatus, DownloadTarget,
-    RuntimeSnapshot, SpyRvoStatus,
+    RuntimeSnapshot,
 };
 use cel_store::RuntimeState;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
+use whatsapp_rust::SendResult;
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 pub struct WaBotActions {
@@ -59,6 +60,10 @@ impl WaBotActions {
         tokio::task::block_in_place(|| Handle::current().block_on(fut))
     }
 
+    fn target_label(&self, custom: Option<String>) -> String {
+        custom.map_or_else(|| "PC Owner (default)".to_owned(), |jid| self.format_target_label(&jid))
+    }
+
     fn format_target_label(&self, jid: &str) -> String {
         if jid.ends_with("@g.us")
             && let Some(name) =
@@ -69,62 +74,9 @@ impl WaBotActions {
         jid.to_owned()
     }
 
-    fn ensure_send_allowed(&self, chat: &str) -> BotResult<()> {
-        if !self.ban.may_send(chat, Instant::now()) {
-            return Err(BotError::WhatsApp(
-                "pengiriman ditahan sementara oleh guard ban/timelock".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn send_message_returning_id(
-        &self,
-        to_jid: &Jid,
-        mut payload: wa::Message,
-        apply_ephemeral: bool,
-    ) -> BotResult<String> {
-        let chat = to_jid.to_string();
-        self.ensure_send_allowed(&chat)?;
-        if apply_ephemeral && let Some(exp) = self.msg_ctx.message.get_ephemeral_expiration() {
-            payload.set_ephemeral_expiration(exp);
-        }
-        let is_group = chat.ends_with("@g.us");
-
-        self.block_on(async {
-            self.throttle.wait(&chat).await;
-            let first = self
-                .msg_ctx
-                .client
-                .send(whatsapp_rust::SendRequest::new(to_jid, payload.clone()))
-                .await;
-            match first {
-                Ok(res) => Ok(res.message_id.to_string()),
-                Err(err) if is_group && err.to_string().contains("code=400") => {
-                    let chat_label =
-                        crate::roster::resolve_chat_label(&self.msg_ctx.client, to_jid).await;
-                    tracing::warn!(chat = %chat_label, "kirim grup gagal 400, menyegarkan routing grup");
-                    let _ = self.msg_ctx.client.groups().refresh_routing_info(to_jid).await;
-                    self.msg_ctx
-                        .client
-                        .send(whatsapp_rust::SendRequest::new(to_jid, payload))
-                        .await
-                        .map(|res| res.message_id.to_string())
-                        .map_err(|e| BotError::WhatsApp(e.to_string()))
-                }
-                Err(err) => Err(BotError::WhatsApp(err.to_string())),
-            }
-        })
-    }
-
-    fn send_message_with_repair(
-        &self,
-        to_jid: &Jid,
-        payload: wa::Message,
-        apply_ephemeral: bool,
-    ) -> BotResult<()> {
-        self.send_message_returning_id(to_jid, payload, apply_ephemeral)
-            .map(|_| ())
+    fn send_reply(&self, payload: wa::Message) -> BotResult<SendResult> {
+        let chat = &self.msg_ctx.info.source.chat;
+        self.block_on(send_checked(&self.msg_ctx, &self.throttle, &self.ban, chat, payload))
     }
 }
 
@@ -133,23 +85,23 @@ impl BotActions for WaBotActions {
         let jid: Jid = chat_jid
             .parse()
             .map_err(|e| BotError::WhatsApp(format!("JID tidak valid '{chat_jid}': {e}")))?;
-        self.send_message_with_repair(&jid, wa::Message::text(text), false)
+        let message = wa::Message::text(text);
+        self.block_on(send_guarded(&self.msg_ctx.client, &self.throttle, &self.ban, &jid, message))
+            .map(|_| ())
     }
 
     fn reply_text(&self, text: &str) -> BotResult<()> {
         let quote_ctx = self.msg_ctx.build_quote_context();
         let payload = wa::Message::text_with_context(text, quote_ctx);
-        self.send_message_with_repair(&self.msg_ctx.info.source.chat, payload, true)
+        self.send_reply(payload).map(|_| ())
     }
 
     fn react(&self, emoji: &str) -> BotResult<()> {
         let chat = self.msg_ctx.info.source.chat.to_string();
-        self.ensure_send_allowed(&chat)?;
-        self.block_on(async {
-            self.throttle.wait(&chat).await;
-            self.msg_ctx.react(emoji).await
-        })
-        .map_err(|e| BotError::WhatsApp(e.to_string()))?;
+        self.ban.ensure_may_send(&chat)?;
+        // Unpaced: a reaction must not push the reply behind the per-chat send gap.
+        self.block_on(self.msg_ctx.react(emoji))
+            .map_err(|e| BotError::WhatsApp(e.to_string()))?;
         Ok(())
     }
 
@@ -206,20 +158,17 @@ impl BotActions for WaBotActions {
         let wa_db_bytes = std::fs::metadata(&self.cfg.wa_db_path)
             .ok()
             .map(|m| m.len());
-        let (_, spyrvo_global, spyrvo_list) = self.state.spyrvo_status("");
         let def = self.defense.snapshot(self.state.defense_config());
         let (_, no_prefix) = self
             .state
             .effective_prefixes(&self.cfg.prefixes, self.cfg.no_prefix);
         RuntimeSnapshot {
             wa_db_bytes,
-            lang: self.cfg.lang.code(),
             no_prefix,
             typo_suggest: self.cfg.typo_suggest,
             anti_call: self.cfg.anti_call,
             auto_read: self.cfg.auto_read,
-            spyrvo_global,
-            spyrvo_chats: spyrvo_list.len(),
+            spyrvo_global: self.state.spyrvo_global(),
             defense_active: def.config.active,
             defense_blocked: def.blocked_count,
         }
@@ -243,28 +192,12 @@ impl BotActions for WaBotActions {
         ))
     }
 
-    fn spyrvo_status(&self, chat_jid: &str) -> SpyRvoStatus {
-        let (chat_enabled, global_enabled, active_chats) = self.state.spyrvo_status(chat_jid);
-        SpyRvoStatus {
-            chat_enabled,
-            global_enabled,
-            active_chats,
-        }
-    }
-
-    fn set_spyrvo_chat(&self, chat_jid: &str, enabled: bool) -> BotResult<()> {
-        self.state.set_spyrvo_chat(chat_jid, enabled)
-    }
-
     fn set_spyrvo_global(&self, enabled: bool) -> BotResult<()> {
         self.state.set_spyrvo_global(enabled)
     }
 
     fn spyrvo_target(&self) -> String {
-        match self.state.spyrvo_target() {
-            Some(jid) => self.format_target_label(&jid),
-            None => "PC Owner (default)".to_owned(),
-        }
+        self.target_label(self.state.spyrvo_target())
     }
 
     fn set_spyrvo_target(&self, target: Option<String>) -> BotResult<()> {
@@ -303,8 +236,7 @@ impl BotActions for WaBotActions {
         let text = downloader::yt::format_search_list(query, &items, started.elapsed().as_secs_f64());
         let quote_ctx = self.msg_ctx.build_quote_context();
         let payload = wa::Message::text_with_context(&text, quote_ctx);
-        let sent_id =
-            self.send_message_returning_id(&self.msg_ctx.info.source.chat, payload, true)?;
+        let sent_id = self.send_reply(payload)?.message_id.to_string();
         downloader::yt::save_search_session(
             sent_id,
             self.msg_ctx.info.source.chat.to_string(),
@@ -377,7 +309,7 @@ impl BotActions for WaBotActions {
         let mut payload = wa::Message::default();
         payload.extended_text_message = waproto::protobuf::MessageField::some(ext);
 
-        self.send_message_with_repair(chat, payload, true)
+        self.send_reply(payload).map(|_| ())
     }
 
     fn convert_media(&self, format: &str) -> BotResult<()> {
@@ -516,11 +448,7 @@ impl BotActions for WaBotActions {
     }
 
     fn claude_watch_target(&self) -> String {
-        let custom = self.state.claude_watch_target();
-        let jid = custom
-            .as_deref()
-            .unwrap_or(crate::runner::CLAUDE_WATCH_TARGET_JID);
-        self.format_target_label(jid)
+        self.target_label(self.state.claude_watch_target())
     }
 
     fn set_claude_watch_target(&self, target: Option<String>) -> BotResult<()> {

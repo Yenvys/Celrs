@@ -88,6 +88,7 @@ fn handle_convert(ctx: &PluginContext) -> BotResult<()> {
                 "*Audio:* _tomp3_, _towav_, _toogg_, _tovn_, _bass_, _slow_, _nightcore_, _reverse_",
                 "*Efek & Bentuk:* _blur_, _pixel_, _8bit_, _sketsa_, _gray_, _invert_, _mirror_, _rotate_, _duotone_, _vintage_, _vignette_, _noise_, _glitch_, _halftone_, _cartoon_, _oilpaint_, _tiltshift_, _colorsplash_, _coloring_, _circle_, _rounded_, _border_",
                 "*Layout & Util:* _resize <WxH|preset>_, _split <CxR>_, _collage_, _ascii_, _palette_, _stego_, _pdfimg_, _pdfextract_, _topdf_, _totxt_, _tourl_",
+                "*Privasi:* _topdf_, format dokumen (Convertio) dan _tourl_ mengirim file ke server luar, link _tourl_ bisa dibuka siapa saja. Jangan untuk file rahasia.",
             ],
             "Konversi Media, Efek & Utilitas Gambar",
         ));

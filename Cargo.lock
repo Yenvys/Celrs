@@ -243,7 +243,6 @@ dependencies = [
  "cel-types",
  "dotenvy",
  "serde",
- "serde_json",
  "tracing",
  "tracing-subscriber",
 ]

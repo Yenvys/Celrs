@@ -2,3 +2,5 @@
 *.sha256 text eol=lf
 *.rs text eol=lf
 *.toml text eol=lf
+vendor/*.patch -text
+deploy/*.service text eol=lf

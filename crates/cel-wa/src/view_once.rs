@@ -1,8 +1,8 @@
 //! Shared View-Once unwrap/re-upload helpers, snapshot store (for `.rvo`), and silent SpyRVO capture.
 
 use crate::ban::BanState;
-use crate::downloader::media::send_checked;
-use crate::identity;
+use crate::downloader::media::{send_checked, send_guarded};
+use crate::identity::{self, notify_targets};
 use crate::media_ops::sticker_message_from_upload;
 use crate::throttle::SendThrottle;
 use cel_core::{BotConfig, normalize_phone_digits, redact_log};
@@ -11,7 +11,6 @@ use cel_store::RuntimeState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
 use whatsapp_rust::UploadOptions;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::download::DownloadLimits;
@@ -726,7 +725,7 @@ pub async fn capture_if_spyrvo(
     if ctx.info.is_status_stanza
         || ctx.info.source.is_from_me
         || chat_str == "status@broadcast"
-        || !state.is_spyrvo_enabled(&chat_str)
+        || !state.spyrvo_global()
         || !is_view_once(&ctx.message)
     {
         return;
@@ -734,38 +733,14 @@ pub async fn capture_if_spyrvo(
 
     let resolved_sender = identity::resolve_sender(ctx).await;
 
-    let targets: Vec<String> = match state.spyrvo_target() {
-        Some(custom) => vec![custom],
-        None => {
-            let mut owner_nums: Vec<String> = cfg
-                .owners
-                .iter()
-                .map(|n| normalize_phone_digits(n))
-                .filter(|n| !n.is_empty())
-                .collect();
-            if owner_nums.is_empty()
-                && let Some(pn) = ctx.client.pn()
-            {
-                let self_num = normalize_phone_digits(&pn.to_string());
-                if !self_num.is_empty() {
-                    owner_nums.push(self_num);
-                }
-            }
-            owner_nums.sort();
-            owner_nums.dedup();
-            owner_nums
-                .into_iter()
-                .map(|num| format!("{num}@s.whatsapp.net"))
-                .collect()
-        }
-    };
+    let targets = notify_targets(state.spyrvo_target(), cfg, &ctx.client);
     if targets.is_empty() {
         tracing::warn!("spyrvo dilewati: target kosong, OWNER_NUMBERS kosong dan PN akun belum tersedia");
         return;
     }
 
     tracing::info!(
-        chat = %chat_str,
+        chat = %redact_log(&chat_str),
         sender = %redact_log(&resolved_sender.num),
         targets = targets.len(),
         "spyrvo mendeteksi view-once masuk"
@@ -828,62 +803,30 @@ pub async fn capture_if_spyrvo(
         _ => None,
     };
 
-    for target_str in targets {
-        if !ban.may_send(&target_str, Instant::now()) {
-            tracing::warn!(target = %redact_log(&target_str), "spyrvo kirim ditahan guard ban/timelock");
-            continue;
-        }
-        let Ok(target_jid) = target_str.parse::<Jid>() else {
-            tracing::warn!(target = %redact_log(&target_str), "spyrvo JID target tidak valid");
-            continue;
-        };
-
-        match &rebuilt {
-            Ok(media) => {
+    for target in &targets {
+        let send = |payload| send_guarded(&ctx.client, throttle, ban, target, payload);
+        let sent = match (&rebuilt, &fallback_thumb) {
+            (Ok(media), _) => {
                 if media.needs_separate_caption {
-                    throttle.wait(&target_str).await;
-                    let _ = ctx
-                        .client
-                        .send(whatsapp_rust::SendRequest::new(
-                            &target_jid,
-                            wa::Message::text(&header_text),
-                        ))
-                        .await;
+                    let _ = send(wa::Message::text(&header_text)).await;
                 }
-                throttle.wait(&target_str).await;
-                match ctx
-                    .client
-                    .send(whatsapp_rust::SendRequest::new(
-                        &target_jid,
-                        media.payload.clone(),
-                    ))
-                    .await
-                {
-                    Ok(_) => tracing::info!(
-                        chat = %chat_label,
-                        kind = media.kind_label,
-                        target = %redact_log(&target_str),
-                        "spyrvo berhasil kirim view-once ke target"
-                    ),
-                    Err(err) => {
-                        tracing::warn!(target = %redact_log(&target_str), error = %err, "spyrvo gagal kirim ke target");
-                    }
-                }
+                send(media.payload.clone()).await
             }
-            Err(err) => {
-                if let Some(thumb_msg) = &fallback_thumb {
-                    throttle.wait(&target_str).await;
-                    let _ = ctx
-                        .client
-                        .send(whatsapp_rust::SendRequest::new(
-                            &target_jid,
-                            thumb_msg.clone(),
-                        ))
-                        .await;
-                } else {
-                    tracing::warn!(chat = %chat_label, error = %err, "spyrvo gagal ekstrak view-once");
-                }
+            (Err(_), Some(thumb_msg)) => send(thumb_msg.clone()).await,
+            (Err(err), None) => {
+                tracing::warn!(chat = %redact_log(&chat_label), error = %err, "spyrvo gagal ekstrak view-once");
+                return;
             }
+        };
+        let target = redact_log(&target.to_string());
+        match sent {
+            Ok(_) => tracing::info!(
+                chat = %redact_log(&chat_label),
+                kind = rebuilt.as_ref().map_or(kind_hint, |media| media.kind_label),
+                target = %target,
+                "spyrvo berhasil kirim view-once ke target"
+            ),
+            Err(err) => tracing::warn!(target = %target, error = %err, "spyrvo gagal kirim ke target"),
         }
     }
 }

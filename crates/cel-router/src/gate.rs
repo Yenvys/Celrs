@@ -6,12 +6,7 @@ pub fn authorize(
     caller: &Caller,
     meta: &PluginMeta,
     mode: BotMode,
-    is_disabled: bool,
 ) -> Result<(), DenyReason> {
-    if is_disabled {
-        return Err(DenyReason::PluginDisabled);
-    }
-
     if !caller.is_owner {
         match mode {
             BotMode::SelfOnly => return Err(DenyReason::ModeRestricted(mode)),
@@ -33,10 +28,6 @@ pub fn authorize(
 
     if meta.admin_only && !caller.is_owner && !caller.is_admin {
         return Err(DenyReason::GroupAdminOnly);
-    }
-
-    if meta.bot_admin_only && caller.is_group && !caller.is_bot_admin {
-        return Err(DenyReason::BotAdminOnly);
     }
 
     Ok(())

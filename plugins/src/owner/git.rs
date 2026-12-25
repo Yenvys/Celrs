@@ -1,4 +1,5 @@
 use super::fm::split_fm_args;
+use super::restart::find_repo_root;
 use super::{reply_chunked, run_command_with_timeout};
 use cel_core::messages;
 use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
@@ -11,25 +12,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_OUTPUT_CHARS: usize = 15_000;
 
 fn default_repo_root() -> PathBuf {
-    let mut seeds = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        seeds.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        seeds.push(dir.to_path_buf());
-    }
-    for seed in seeds {
-        let mut cur = Some(seed.as_path());
-        while let Some(dir) = cur {
-            if dir.join(".git").exists() {
-                return dir.to_path_buf();
-            }
-            cur = dir.parent();
-        }
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    find_repo_root().unwrap_or_else(|| PathBuf::from("."))
 }
 
 static GIT_CWD: LazyLock<Mutex<PathBuf>> = LazyLock::new(|| Mutex::new(default_repo_root()));
@@ -100,7 +83,7 @@ fn run_git(cwd: &Path, args: &[String]) -> Result<(bool, String), String> {
         .env("PAGER", "cat")
         .env("GIT_EDITOR", "true");
 
-    let (stdout, stderr, status, timed_out) = run_command_with_timeout(cmd, GIT_TIMEOUT)
+    let (stdout, stderr, status, timed_out) = run_command_with_timeout(&mut cmd, GIT_TIMEOUT)
         .map_err(|e| format!("gagal menjalankan git: {e}"))?;
     if timed_out {
         return Err(format!("perintah git timeout ({}s)", GIT_TIMEOUT.as_secs()));

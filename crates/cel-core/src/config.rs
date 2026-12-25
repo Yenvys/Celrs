@@ -1,4 +1,3 @@
-use crate::i18n::Lang;
 use cel_types::{BotError, BotMode, BotResult};
 use std::collections::HashSet;
 use std::env;
@@ -20,7 +19,6 @@ pub struct BotConfig {
     pub owners: HashSet<String>,
     pub prefixes: Vec<String>,
     pub default_mode: BotMode,
-    pub lang: Lang,
     pub no_prefix: bool,
     pub typo_suggest: bool,
     pub anti_call: bool,
@@ -54,7 +52,17 @@ pub fn normalize_phone_digits(raw: &str) -> String {
 
 impl BotConfig {
     pub fn load() -> BotResult<Self> {
-        let _ = dotenvy::dotenv();
+        // dotenvy stops at the first bad line, so every setting after it would silently be missing.
+        match dotenvy::dotenv() {
+            Err(dotenvy::Error::LineParse(..)) => {
+                let items = dotenvy::dotenv_iter().into_iter().flatten();
+                return Err(BotError::Config(describe_bad_env_line(items)));
+            }
+            Err(err) if !err.not_found() => {
+                return Err(BotError::Config(format!(".env tidak bisa dibaca: {err}")));
+            }
+            _ => {}
+        }
 
         let bot_name = env_or("BOT_NAME", "CelRust");
         let owners = env::var("OWNER_NUMBERS")
@@ -70,11 +78,6 @@ impl BotConfig {
         let default_mode = match env::var("BOT_MODE") {
             Ok(v) if !v.trim().is_empty() => BotMode::from_str(&v).map_err(BotError::Config)?,
             _ => BotMode::SelfOnly,
-        };
-
-        let lang = match env::var("BOT_LANG") {
-            Ok(v) if !v.trim().is_empty() => Lang::from_str(&v).map_err(BotError::Config)?,
-            _ => Lang::Id,
         };
 
         let no_prefix = force_no_prefix || env_bool("NO_PREFIX", false);
@@ -117,7 +120,6 @@ impl BotConfig {
             owners,
             prefixes,
             default_mode,
-            lang,
             no_prefix,
             typo_suggest,
             anti_call,
@@ -128,6 +130,19 @@ impl BotConfig {
             state_path,
         })
     }
+}
+
+/// Points at the bad line by the last good key: dotenvy's own message quotes the secret value.
+fn describe_bad_env_line(
+    items: impl Iterator<Item = dotenvy::Result<(String, String)>>,
+) -> String {
+    let place = items
+        .map_while(Result::ok)
+        .last()
+        .map_or("pertama".to_owned(), |(key, _)| format!("setelah {key}"));
+    format!(
+        "baris {place} di .env salah format. Nilai yang berisi spasi atau ; harus diapit tanda kutip tunggal: NAMA='...'"
+    )
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -172,7 +187,23 @@ fn env_bool(key: &str, default: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_phone_digits, parse_prefixes_env};
+    use super::{describe_bad_env_line, normalize_phone_digits, parse_prefixes_env};
+
+    #[test]
+    fn example_env_file_has_no_bad_line() {
+        let example = include_str!("../../../.env.example");
+        for item in dotenvy::from_read_iter(example.as_bytes()) {
+            item.unwrap();
+        }
+    }
+
+    #[test]
+    fn bad_env_line_is_located_without_showing_the_secret() {
+        let env = "BOT_NAME=Cel\nTHREADS_COOKIE=ig_did=abc; sesi=SANGATRAHASIA\nX_CT0=lain\n";
+        let text = describe_bad_env_line(dotenvy::from_read_iter(env.as_bytes()));
+        assert!(text.contains("setelah BOT_NAME"), "{text}");
+        assert!(!text.contains("RAHASIA") && !text.contains("ig_did"), "{text}");
+    }
 
     #[test]
     fn normalizes_indonesian_leading_zero_to_62() {

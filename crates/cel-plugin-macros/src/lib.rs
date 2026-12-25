@@ -53,7 +53,6 @@ pub fn cel_plugin(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut scope = "anywhere".to_owned();
     let mut owner_only = false;
     let mut admin_only = false;
-    let mut bot_admin_only = false;
 
     for meta in args {
         let Meta::NameValue(nv) = meta else {
@@ -75,7 +74,6 @@ pub fn cel_plugin(attr: TokenStream, item: TokenStream) -> TokenStream {
             "scope" => parse_str_lit(&nv.value).map(|v| scope = v),
             "owner_only" => parse_bool_lit(&nv.value).map(|v| owner_only = v),
             "admin_only" => parse_bool_lit(&nv.value).map(|v| admin_only = v),
-            "bot_admin_only" => parse_bool_lit(&nv.value).map(|v| bot_admin_only = v),
             _ => Err(syn::Error::new_spanned(nv.path, "atribut plugin tidak dikenal")),
         };
         if let Err(e) = res {
@@ -144,7 +142,6 @@ pub fn cel_plugin(attr: TokenStream, item: TokenStream) -> TokenStream {
                 scope: #scope_tokens,
                 owner_only: #owner_only,
                 admin_only: #admin_only,
-                bot_admin_only: #bot_admin_only,
             },
             handler: #fn_ident,
         };

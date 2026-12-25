@@ -14,11 +14,11 @@ fn handle_spyrvo(ctx: &PluginContext) -> BotResult<()> {
     let offset = usize::from(matches!(first.as_deref(), Some("global" | "all")));
     let arg = ctx.args.get(offset).map(|s| s.to_ascii_lowercase());
 
-    let status = ctx.actions.spyrvo_status(&ctx.msg.caller.chat_jid);
+    let enabled = ctx.actions.runtime_snapshot().spyrvo_global;
     let target = ctx.actions.spyrvo_target();
     match arg.as_deref() {
         Some("on" | "1" | "aktif" | "enable") => {
-            if status.global_enabled {
+            if enabled {
                 return ctx.reply(messages::warn(&format!(
                     "*SpyRVO* sudah dalam keadaan *AKTIF*.\n> • Target: _{target}_"
                 )));
@@ -30,7 +30,7 @@ fn handle_spyrvo(ctx: &PluginContext) -> BotResult<()> {
             )))
         }
         Some("off" | "0" | "mati" | "disable") => {
-            if !status.global_enabled {
+            if !enabled {
                 return ctx.reply(messages::warn("*SpyRVO* sudah dalam keadaan *NONAKTIF*."));
             }
             ctx.actions.set_spyrvo_global(false)?;
@@ -88,7 +88,7 @@ fn handle_spyrvo(ctx: &PluginContext) -> BotResult<()> {
             &[
                 &format!(
                     "Status SpyRVO Global saat ini: _{}_",
-                    if status.global_enabled { "AKTIF" } else { "NONAKTIF" }
+                    if enabled { "AKTIF" } else { "NONAKTIF" }
                 ),
                 &format!("Target kirim: _{target}_"),
             ],

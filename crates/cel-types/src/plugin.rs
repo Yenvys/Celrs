@@ -45,7 +45,6 @@ pub struct PluginMeta {
     pub scope: CommandScope,
     pub owner_only: bool,
     pub admin_only: bool,
-    pub bot_admin_only: bool,
 }
 
 impl PluginMeta {
@@ -64,7 +63,6 @@ impl PluginMeta {
             scope: CommandScope::Anywhere,
             owner_only: false,
             admin_only: false,
-            bot_admin_only: false,
         }
     }
 }
@@ -76,6 +74,8 @@ pub struct Caller {
     pub chat_jid: String,
     pub push_name: String,
     pub is_from_me: bool,
+    /// The chat is the bot account's own "message yourself" chat.
+    pub is_self_chat: bool,
     pub is_owner: bool,
     pub is_group: bool,
     pub is_admin: bool,
@@ -100,6 +100,7 @@ pub struct IncomingMessage {
     pub body: String,
     pub timestamp_secs: i64,
     pub has_media: bool,
+    pub is_forwarded: bool,
     pub quoted: Option<QuotedMessage>,
     pub received_at: Option<std::time::Instant>,
 }

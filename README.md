@@ -8,22 +8,25 @@ Base self-bot WhatsApp ringan dan cepat berbasis **Rust** dengan pemisahan defin
 ├── crates/
 │   ├── cel-bot/            # Entrypoint binary, CLI subcommands, test linking, & jemalloc (Linux)
 │   ├── cel-types/          # Definisi terpisah: BotError, BotMode, DenyReason, SecurityThreat, SkipReason, ShutdownReason, PluginMeta
-│   ├── cel-core/           # Config (.env), i18n tertanam (locales/id.json & en.json), logger, redaksi log, JID/LID, & VmRSS
-│   ├── cel-store/          # State runtime atomik (data/state.json) & tracker cooldown
+│   ├── cel-core/           # Config (.env), logger, redaksi log, JID/LID, & VmRSS
+│   ├── cel-store/          # State runtime atomik (data/state.json)
 │   ├── cel-plugin-macros/  # Proc-macro #[cel_plugin(...)] untuk registrasi linkme otomatis
 │   ├── cel-plugin-api/     # Context, trait BotActions, PLUGIN_REGISTRY, & catch_unwind sandbox
 │   ├── cel-router/         # Parser (prefix/no_prefix), typo suggestion, gate otorisasi, & anti-bug scanner lokal
 │   └── cel-wa/             # Runtime WhatsApp: SqliteStore, roster cache, retry/decrypt quarantine, ban/throttle/dedup, session cleanup
-├── plugins/                # Plugin terpisah per kategori (general/, owner/)
-├── vendor/                 # Fork/patch wacore, waproto, whatsapp-rust, wa-sqlite-storage
-├── .github/workflows/      # CI test/check & build release statis Linux x86_64
-└── launcher.js             # Bootstrap opsional tanpa dependency untuk panel Pterodactyl/VPS
+├── plugins/                # Plugin terpisah per kategori (downloader/, owner/, sticker/, tools/)
+├── deploy/                 # File service systemd untuk VPS
+├── vendor/                 # whatsapp-rust 0.8.0 yang diubah, bedanya dicatat di upstream-0.8.0.patch
+├── .github/workflows/      # CI test/check
+└── .env.example            # Contoh semua setelan .env
 ```
 
-## Fitur Core Engine (Zero External API)
+## Fitur Core Engine
 
-* **Isolasi Per-Pesan & Graceful Shutdown**: handler dieksekusi di `tokio::spawn` + `spawn_blocking`, serta menangani `SIGINT` dan `SIGTERM` (Linux/Docker/Pterodactyl).
-* **Pelindung Akun & Kecepatan**: `RosterCache` grup (TTL `90 detik`, auto-invalidate `Event::GroupUpdate`), `RetryPolicy` & `DecryptPolicy`, `BanState` (`402` temporary ban / `463` reach-out timelock), `SendThrottle` non-blocking saat idle, `InboundDedup` (`30 detik`), auto-repair kiriman grup (`code=400`), dan sinkronisasi timer pesan sementara (`ephemeral_expiration`).
+Engine inti jalan lokal. Beberapa command mengirim data ke server luar, lihat [Server Luar](#server-luar).
+
+* **Isolasi Per-Pesan & Graceful Shutdown**: handler dieksekusi di `tokio::spawn` + `spawn_blocking`, serta menangani `SIGINT` dan `SIGTERM` (Linux/Docker).
+* **Pelindung Akun & Kecepatan**: `RosterCache` grup (TTL `1 jam`, auto-invalidate `Event::GroupUpdate`), `RetryPolicy` & `DecryptPolicy`, `BanState` (`402` temporary ban / `463` reach-out timelock), `SendThrottle` non-blocking saat idle, `InboundDedup` (`30 detik`), auto-repair kiriman grup (`code=400`), dan sinkronisasi timer pesan sementara (`ephemeral_expiration`).
 * **Anti-Bug & Redaksi Log Lokal**: memindai pesan non-owner (batas `60k` karakter, control/CR flood, hidden Unicode/SPR, combining flood) dan menyensor token/nomor panjang di log.
 * **Maintenance SQLite Otomatis**: cleanup berkala tiap 10 menit (ditunda 10 menit saat startup) untuk `msg_secrets`, `sent_messages`, `pending_inbound_messages`, `prekeys` yatim/rusak, `identities` rusak, sesi yatim, serta `WAL checkpoint` & `shrink_memory`.
 
@@ -44,24 +47,56 @@ cel-bot pair-code 6281234567890       # Paksa pairing code (opsional tambah cust
 cel-bot pair-qr                       # Paksa mode QR code
 ```
 
-Opsi utama `.env`: `BOT_NAME`, `OWNER_NUMBERS`, `PREFIXES`, `BOT_MODE` (`self`|`public`|`group`|`private`), `BOT_LANG` (`id`|`en`), `COOLDOWN_SECS`, `NO_PREFIX`, `TYPO_SUGGEST`, `ANTICALL`, `AUTOREAD`, `LOGIN_METHOD`, `PAIRING_NUMBER`, `PAIRING_CODE`.
+Opsi utama `.env`: `BOT_NAME`, `OWNER_NUMBERS`, `PREFIXES`, `BOT_MODE` (`self`|`public`|`group`|`private`), `NO_PREFIX`, `TYPO_SUGGEST`, `ANTICALL`, `AUTOREAD`, `LOGIN_METHOD`, `PAIRING_NUMBER`, `PAIRING_CODE`. Daftar lengkap ada di [`.env.example`](.env.example). Satu baris `.env` yang salah format membuat bot menolak jalan, dan pesannya menyebut letak baris itu.
+
+## Jalan di VPS
+
+File service menganggap repo ada di `/root/celrs`. Sesuaikan isinya kalau beda.
+
+```bash
+cargo build --release
+cp deploy/cel-bot.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now cel-bot
+```
+
+## Memperbarui Library WhatsApp
+
+`vendor/` berasal dari versi 0.8.0 di crates.io. Semua perubahan CelRust ada di [`vendor/upstream-0.8.0.patch`](vendor/upstream-0.8.0.patch). Untuk naik versi, salin versi baru ke `vendor/`, lalu pasang lagi perubahan itu dengan `git apply --directory=vendor --reject vendor/upstream-0.8.0.patch`.
+
+Kalau isi `vendor/` diubah, buat ulang patch-nya.
 
 ## Command Bawaan
 
-### General
-* `.ping` / `.p` / `.status` — Cek latensi respon lokal dan ping ke server WhatsApp
-* `.info` / `.i` / `.botinfo` `[command]` — Statistik memori, CPU, uptime, runtime bot, & detail command
-* `.menu` / `.help` — Daftar perintah per kategori
-* `.del` / `.delete` — Hapus pesan yang di-reply (pesan sendiri atau pesan grup jika pemanggil & bot admin)
-* `.rvo` / `.readviewonce` / `.once` — Ekstrak media view-once (1x lihat) yang di-reply
+`cel-bot plugins` menampilkan semua command beserta aliasnya.
+
+* **Tools**: `.menu`, `.ping`, `.info`, `.convert`, `.hd`, `.ocr`, `.rvo`, `.tagall`
+* **Downloader**: `.dl`, `.play`, `.spotify`
+* **Sticker**: `.s`, `.sm`, `.sa`, `.qc`, `.crop`
 
 ### Owner
-* `.mode` / `.m` `<self|public|group|private>` — Ubah mode akses bot
-* `.defender` / `.def` / `.defense` / `.skip` — Atur pertahanan anti-bug/virtex/flood (`block`, `delete`, `kick`, `notif`, `maxchars`, whitelist status)
-* `.spyrvo` / `.autorvo` `<on|off|global on|global off|list>` — Tangkap pesan view-once diam-diam ke PC Owner
-* `.clearsession` / `.cs` / `.prunedb` — Bersihkan sesi & prekey SQLite usang secara manual
-* `.exec` / `.sh` / `.$` `<command>` — Jalankan perintah shell lokal (timeout `30 detik`)
-* `.restart` / `.reboot` — Restart bersih (exit code `0`)
+* `.mode` / `.m` `<self|public|group|private>`: ubah mode akses bot
+* `.prefix` / `.setprefix`: ubah prefix command
+* `.defender` / `.def` / `.skip` / `.wl`: atur pertahanan anti-bug/virtex/flood dan whitelist
+* `.spyrvo` / `.autorvo` `<on|off|target>`: tangkap pesan view-once di semua chat dan kirim ke target
+* `.rfr`: pantau link referral Claude di Threads dan X. Dikirim ke chat owner kalau target belum diatur
+* `.clearsession` / `.cs` / `.prunedb`: bersihkan sesi & prekey SQLite usang
+* `.exec` / `.sh` / `$` `<command>`: jalankan shell (timeout `120 detik`, bisa dinaikkan sampai `600 detik`)
+* `.eval` / `>`: jalankan kode
+* `.fm` / `.ls` / `.cat` / ...: file manager, terkunci di `data/Doc`
+* `.git`: jalankan git di repo bot
+* `.vps` / `~`: status dan kelola server. `~ backup` berisi kredensial, jadi hanya jalan di chat dengan nomor sendiri
+* `.restart` / `.reboot`: tarik update, build, lalu keluar dengan kode `0`. Harus ada systemd yang menyalakannya lagi, lihat [Jalan di VPS](#jalan-di-vps)
+
+`$`, `>` dan `~` tanpa prefix hanya jalan di chat dengan nomor sendiri dan tidak untuk pesan terusan. Di chat lain pakai prefix, misalnya `.$`, `.>` atau `.~`.
+
+### Server Luar
+
+Jangan pakai command ini untuk file rahasia:
+
+* `.convert` ke PDF: demo.gotenberg.dev. Format dokumen lain: convertio.co
+* `.convert tourl`: catbox.moe, tmpfiles.org atau qu.ax (link publik)
+* `.hd`: iloveimg.com, dengan cadangan lokal kalau gagal
 
 ## Menambah Plugin Baru
 
