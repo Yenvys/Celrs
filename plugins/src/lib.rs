@@ -27,6 +27,7 @@ pub fn link_all() {
     std::hint::black_box(&owner::restart::PLUGIN_RESTART);
     std::hint::black_box(&owner::rfr::PLUGIN_RFR);
     std::hint::black_box(&owner::spyrvo::PLUGIN_SPYRVO);
+    std::hint::black_box(&owner::ssweb::PLUGIN_SSWEB);
     std::hint::black_box(&owner::vps::PLUGIN_VPS);
     std::hint::black_box(&sticker::crop::PLUGIN_CROP);
     std::hint::black_box(&sticker::qc::PLUGIN_QC);

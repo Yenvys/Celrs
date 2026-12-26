@@ -427,7 +427,7 @@ pub(crate) async fn send_doc(
 }
 
 /// Uploads a photo or video (told apart by `mime`) and sends it as a reply.
-async fn send_media(
+pub(crate) async fn send_media(
     msg_ctx: &MessageContext,
     throttle: &SendThrottle,
     ban: &BanState,

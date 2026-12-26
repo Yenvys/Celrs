@@ -12,7 +12,7 @@ use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::prelude::MessageBuilderExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-fn missing_bin_err(tool: &str, apt_pkg: &str) -> BotError {
+pub(crate) fn missing_bin_err(tool: &str, apt_pkg: &str) -> BotError {
     BotError::PluginExec(format!(
         "tool _{tool}_ belum terpasang di host. Install dengan: _sudo apt install -y {apt_pkg}_"
     ))

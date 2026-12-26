@@ -330,6 +330,15 @@ impl BotActions for WaBotActions {
         ))
     }
 
+    fn capture_web(&self, request: &str) -> BotResult<()> {
+        self.block_on(crate::ssweb::capture_and_send(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+            request,
+        ))
+    }
+
     fn ocr_image(&self) -> BotResult<()> {
         self.block_on(crate::img_tools::ocr_and_send(
             &self.msg_ctx,

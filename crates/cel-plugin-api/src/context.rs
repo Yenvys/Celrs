@@ -109,6 +109,11 @@ pub trait BotActions: Send + Sync {
             "upscale gambar tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    fn capture_web(&self, _request: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "foto situs tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn ocr_image(&self) -> BotResult<()> {
         Err(cel_types::BotError::PluginExec(
             "OCR tidak tersedia di konteks ini".to_owned(),

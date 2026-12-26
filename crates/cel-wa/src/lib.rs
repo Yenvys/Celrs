@@ -15,6 +15,7 @@ pub mod roster;
 pub mod runner;
 pub mod serializer;
 pub mod session_cleanup;
+pub mod ssweb;
 pub mod sticker;
 pub mod sticker_pack;
 pub mod threads_watch;

@@ -60,6 +60,12 @@ systemctl daemon-reload
 systemctl enable --now cel-bot
 ```
 
+`.ssweb` butuh Chromium versi tanpa layar (sekitar 225 MB setelah dipasang):
+
+```bash
+apt install -y chromium-headless-shell chromium-sandbox fonts-noto-color-emoji
+```
+
 ## Memperbarui Library WhatsApp
 
 `vendor/` berasal dari versi 0.8.0 di crates.io. Semua perubahan CelRust ada di [`vendor/upstream-0.8.0.patch`](vendor/upstream-0.8.0.patch). Untuk naik versi, salin versi baru ke `vendor/`, lalu pasang lagi perubahan itu dengan `git apply --directory=vendor --reject vendor/upstream-0.8.0.patch`.
@@ -80,6 +86,7 @@ Kalau isi `vendor/` diubah, buat ulang patch-nya.
 * `.defender` / `.def` / `.skip` / `.wl`: atur pertahanan anti-bug/virtex/flood dan whitelist
 * `.spyrvo` / `.autorvo` `<on|off|target>`: tangkap pesan view-once di semua chat dan kirim ke target
 * `.rfr`: pantau link referral Claude di Threads dan X. Dikirim ke chat owner kalau target belum diatur
+* `.ssweb` `<link> [opsi]`: foto situs. Opsi bisa digabung: `-hp`, `-tablet`, `-full` (seluruh halaman), `-gelap`, `-info`, dan salah satu dari `-pdf`, `-video`, `-el <selector>`. Situs dibuka dengan profil kosong, dan alamat lokal ditolak
 * `.clearsession` / `.cs` / `.prunedb`: bersihkan sesi & prekey SQLite usang
 * `.exec` / `.sh` / `$` `<command>`: jalankan shell (timeout `120 detik`, bisa dinaikkan sampai `600 detik`)
 * `.eval` / `>`: jalankan kode
