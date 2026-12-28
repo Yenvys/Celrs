@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod ban;
+mod code_box;
 pub mod convertio;
 pub mod dedup;
 pub mod defender;

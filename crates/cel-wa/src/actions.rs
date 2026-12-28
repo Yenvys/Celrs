@@ -456,6 +456,10 @@ impl BotActions for WaBotActions {
         ))
     }
 
+    fn send_code(&self, title: &str, language: &str, code: &str) -> BotResult<()> {
+        self.send_reply(crate::code_box::message(title, language, code)).map(|_| ())
+    }
+
     fn save_quoted_media(&self, dest_path: &str) -> BotResult<(String, usize)> {
         let media = self.block_on(media_ops::download_target_media(&self.msg_ctx))?;
         let raw_dest = std::path::PathBuf::from(dest_path);

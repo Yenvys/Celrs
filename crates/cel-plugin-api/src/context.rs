@@ -172,6 +172,12 @@ pub trait BotActions: Send + Sync {
             "pengiriman file lokal tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    /// Sends code as a coloured box. Not every phone shows it.
+    fn send_code(&self, _title: &str, _language: &str, _code: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "kotak kode tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn save_quoted_media(&self, _dest_path: &str) -> BotResult<(String, usize)> {
         Err(cel_types::BotError::PluginExec(
             "penyimpanan media ke host tidak tersedia di konteks ini".to_owned(),
