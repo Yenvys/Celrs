@@ -19,17 +19,18 @@ fn usage(ctx: &PluginContext) -> BotResult<()> {
     let cmd = &ctx.command;
     ctx.reply(messages::format_usage(
         &ctx.prefix,
-        &format!("{cmd} <pertanyaan>"),
+        &format!("{cmd} <pertanyaan> (bisa kirim/reply foto atau file)"),
         &[
             &format!("{cmd} kenapa langit warnanya biru?"),
-            &format!("{cmd} rangkum ini (reply pesan teks)"),
+            &format!("{cmd} rangkum ini (reply pesan, foto, PDF, video, atau voice note)"),
             &format!("{cmd} -i jawab kayak bajak laut | siapa kamu?"),
             &format!("{cmd} reset"),
         ],
         &[
             "Obrolan tiap orang di tiap chat diingat sampai 1 jam setelah pesan terakhir. _reset_ untuk mulai dari awal.",
             "_-i_ memasang instruksi yang dipakai terus sampai _reset_, sekaligus memulai obrolan baru.",
-            "Pertanyaan dan pesan yang di-reply dikirim ke Google, jangan untuk hal rahasia.",
+            "Foto atau file terakhir ikut diingat, maksimal 20 MB.",
+            "Pertanyaan, pesan yang di-reply, dan file-nya dikirim ke Google, jangan untuk hal rahasia.",
         ],
         "Tanya Gemini",
     ))
@@ -40,7 +41,7 @@ fn usage(ctx: &PluginContext) -> BotResult<()> {
     aliases = ["gemini", "ai", "gmn"],
     category = "tools",
     usage = "<pertanyaan> | -i <instruksi> | reset",
-    description = "Ngobrol dengan Gemini, ingat obrolan sebelumnya"
+    description = "Ngobrol dengan Gemini, bisa baca foto dan file"
 )]
 fn handle_gemini(ctx: &PluginContext) -> BotResult<()> {
     let caller = &ctx.msg.caller;
@@ -53,9 +54,7 @@ fn handle_gemini(ctx: &PluginContext) -> BotResult<()> {
     }
 
     let quoted = ctx.msg.quoted.as_ref();
-    if ctx.msg.has_media || quoted.is_some_and(|q| q.has_media && q.body.trim().is_empty()) {
-        return ctx.reply(messages::warn("Gemini di sini cuma bisa baca teks, belum bisa foto, video, atau file."));
-    }
+    let has_media = ctx.msg.has_media || quoted.is_some_and(|q| q.has_media);
 
     if let Some(rest) = instruction_option(question) {
         let (instruction, asked) = rest.split_once('|').unwrap_or((rest, ""));
@@ -64,18 +63,21 @@ fn handle_gemini(ctx: &PluginContext) -> BotResult<()> {
         }
         ctx.actions.reset_gemini(who, instruction.trim())?;
         question = asked.trim();
-        if question.is_empty() {
+        if question.is_empty() && !has_media {
             return ctx.reply(messages::ok("Instruksi dipasang dan obrolan dimulai dari awal."));
         }
     }
 
+    if question.is_empty() && has_media {
+        question = "Jelaskan isi kiriman ini.";
+    }
     let question = with_quoted(question, quoted);
     if question.is_empty() {
         return usage(ctx);
     }
 
     let _ = ctx.react("⏳");
-    match ctx.actions.ask_gemini(who, &question) {
+    match ctx.actions.ask_gemini(who, &question, has_media) {
         Ok(answer) => {
             let _ = ctx.react("✅");
             ctx.reply(format!("♯ *GEMINI*\n\n{answer}"))

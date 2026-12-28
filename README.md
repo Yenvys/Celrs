@@ -77,8 +77,8 @@ Kalau isi `vendor/` diubah, buat ulang patch-nya.
 `cel-bot plugins` menampilkan semua command beserta aliasnya.
 
 * **Tools**: `.menu` / `.h`, `.ping`, `.info`, `.convert`, `.hd`, `.ocr`, `.rvo`, `.tagall`
-  * `.gemini` / `.ai` `<pertanyaan>` (bisa reply pesan teks): ngobrol dengan Gemini tanpa key. Obrolan tiap orang di tiap chat diingat sampai 1 jam setelah pesan terakhir. `-i <instruksi> | [pertanyaan]` memasang instruksi, `reset` memulai dari awal
-  * `.lens` `[link foto]` (kirim/reply foto): cari foto di Google Lens, dibalas dengan link hasilnya. Foto ditaruh di tmpfile.link selama 7 hari
+  * `.gemini` / `.ai` `<pertanyaan>` (bisa kirim/reply teks, foto, PDF, video, atau voice note): ngobrol dengan Gemini tanpa key. Obrolan dan file terakhir tiap orang di tiap chat diingat sampai 1 jam setelah pesan terakhir. `-i <instruksi> | [pertanyaan]` memasang instruksi, `reset` memulai dari awal
+  * `.lens` `[link foto]` (kirim/reply foto): cari 5 situs teratas yang memuat foto itu lewat Yandex, plus link Google Lens. Foto ditaruh di tmpfile.link selama 7 hari
   * `.ssweb` `<link> [opsi]`: foto situs, khusus owner. Opsi bisa digabung: `-hp`, `-tablet`, `-full` (seluruh halaman), `-gelap`, `-info`, dan salah satu dari `-pdf`, `-video`, `-el <selector>`. Situs dibuka dengan profil kosong, dan alamat lokal ditolak
 * **Downloader**: `.dl`, `.play`, `.spotify`
 * **Sticker**: `.s`, `.sm`, `.sa`, `.qc`, `.crop`
@@ -107,7 +107,8 @@ Jangan pakai command ini untuk file rahasia:
 * `.convert` ke PDF: demo.gotenberg.dev. Format dokumen lain: convertio.co
 * `.convert tourl`: catbox.moe, tmpfiles.org atau qu.ax (link publik)
 * `.hd`: iloveimg.com, dengan cadangan lokal kalau gagal
-* `.gemini`: gemini.google.com, termasuk isi pesan yang di-reply
+* `.gemini`: gemini.google.com, termasuk pesan dan file yang di-reply
+* `.lens`: tmpfile.link (link publik), lalu dibuka oleh Yandex
 
 ## Menambah Plugin Baru
 

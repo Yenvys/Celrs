@@ -119,8 +119,9 @@ pub trait BotActions: Send + Sync {
             "pembuat scraper tidak tersedia di konteks ini".to_owned(),
         ))
     }
-    /// `who` keeps the conversations of different people in one chat apart.
-    fn ask_gemini(&self, _who: &str, _question: &str) -> BotResult<String> {
+    /// `who` keeps the conversations of different people in one chat apart. `with_media` adds the sent
+    /// or quoted file to the question.
+    fn ask_gemini(&self, _who: &str, _question: &str, _with_media: bool) -> BotResult<String> {
         Err(cel_types::BotError::PluginExec(
             "Gemini tidak tersedia di konteks ini".to_owned(),
         ))

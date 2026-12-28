@@ -356,8 +356,13 @@ impl BotActions for WaBotActions {
         ))
     }
 
-    fn ask_gemini(&self, who: &str, question: &str) -> BotResult<String> {
-        crate::gemini::ask(&self.gemini_key(who), question)
+    fn ask_gemini(&self, who: &str, question: &str, with_media: bool) -> BotResult<String> {
+        let media = if with_media {
+            Some(self.block_on(media_ops::download_target_media(&self.msg_ctx))?)
+        } else {
+            None
+        };
+        crate::gemini::ask(&self.gemini_key(who), question, media.as_ref())
     }
 
     fn reset_gemini(&self, who: &str, instruction: &str) -> BotResult<()> {

@@ -2,7 +2,8 @@
 //!
 //! Ported from the "InduminaGemini" scraper. Credit: Indumina
 
-use crate::downloader::http::{self, TextResponse};
+use crate::downloader::http::{self, MultipartValue, TextResponse};
+use crate::media_ops::IncomingMedia;
 use cel_plugin_api::{BotError, BotResult};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -14,6 +15,10 @@ const COOKIE_CALL: &str = r#"[[["maGuAc","[0]",null,"generic"]]]"#;
 const CHAT_URL: &str = "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=boq_assistant-bard-web-server_20250729.06_p0&f.sid=4206607810970164620&hl=en-US&_reqid=2813378&rt=c";
 const CHAT_HEADER: (&str, &str) =
     ("x-goog-ext-525001261-jspb", r#"[1,null,null,null,"9ec249fc9ad08861",null,null,null,[4]]"#);
+
+const UPLOAD_URL: &str = "https://content-push.googleapis.com/upload";
+const UPLOAD_HEADER: (&str, &str) = ("Push-ID", "feeds/mcudyrk2a4khkz");
+const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 
 /// Stands in for pictures and widgets that only the web page can show.
 const WIDGET_LINK: &str = "http://googleusercontent.com/";
@@ -28,13 +33,21 @@ struct Session {
     cookie: String,
     /// Ids of the conversation, the last answer and the chosen draft. Null starts a new conversation.
     resume: Value,
+    /// The last file. Gemini cannot open it again by itself, so it goes along with every question.
+    files: Value,
     instruction: String,
     used_at: Instant,
 }
 
 impl Session {
     fn new(instruction: &str) -> Self {
-        Self { cookie: String::new(), resume: Value::Null, instruction: instruction.to_owned(), used_at: Instant::now() }
+        Self {
+            cookie: String::new(),
+            resume: Value::Null,
+            files: Value::Null,
+            instruction: instruction.to_owned(),
+            used_at: Instant::now(),
+        }
     }
 }
 
@@ -62,14 +75,19 @@ pub(crate) fn reset(key: &str, instruction: &str) {
     save(key, Session::new(instruction));
 }
 
-pub(crate) fn ask(key: &str, question: &str) -> BotResult<String> {
+pub(crate) fn ask(key: &str, question: &str, media: Option<&IncomingMedia>) -> BotResult<String> {
     let mut session = load(key);
+    if let Some(media) = media {
+        session.files = upload(media)?;
+    }
     let mut response = send(&mut session, question)?;
     let mut answer = read(&response.body);
     let mut note = "";
     if answer.is_none() && !session.resume.is_null() {
         // Google drops conversations after a while and then refuses to continue them.
-        session = Session::new(&session.instruction);
+        // An old file may be the reason, so only a new one comes along.
+        let files = if media.is_some() { session.files } else { Value::Null };
+        session = Session { files, ..Session::new(&session.instruction) };
         response = send(&mut session, question)?;
         answer = read(&response.body);
         note = "\n\n> Obrolan sebelumnya sudah tidak bisa dilanjutkan, jadi ini dimulai dari awal";
@@ -78,6 +96,31 @@ pub(crate) fn ask(key: &str, question: &str) -> BotResult<String> {
     session.resume = resume;
     save(key, session);
     Ok(whatsapp(&text) + note)
+}
+
+/// Google keeps the file for a day and answers with the name it goes by.
+fn upload(media: &IncomingMedia) -> BotResult<Value> {
+    if media.bytes.len() > MAX_FILE_BYTES {
+        return Err(BotError::PluginExec("file-nya terlalu besar, maksimal 20 MB".to_owned()));
+    }
+    let mime = media.mime.split(';').next().unwrap_or_default().trim();
+    let file = MultipartValue::File { filename: &media.filename, mime, bytes: &media.bytes };
+    let (status, answer) = http::post_multipart(UPLOAD_URL, &[("file", file)], &[UPLOAD_HEADER], 64 * 1024)
+        .map_err(|_| BotError::PluginExec("file-nya gagal dikirim ke Gemini".to_owned()))?;
+    let id = String::from_utf8_lossy(&answer);
+    if status != 200 || !id.starts_with('/') {
+        return Err(BotError::PluginExec(format!("Gemini tidak mau menerima file ini (HTTP {status})")));
+    }
+    Ok(json!([[[id.trim(), file_kind(mime), null, mime], media.filename]]))
+}
+
+fn file_kind(mime: &str) -> u8 {
+    match mime.split('/').next() {
+        Some("image") => 1,
+        Some("video") => 2,
+        Some("audio") => 4,
+        _ => 3,
+    }
 }
 
 fn send(session: &mut Session, question: &str) -> BotResult<TextResponse> {
@@ -103,7 +146,7 @@ fn payload(session: &Session, question: &str) -> String {
     };
     let tools: Vec<u8> = (1..=20).collect();
     let request = json!([
-        [question, 0, null, null, null, null, 0],
+        [question, 0, null, session.files, null, null, 0],
         ["en-US"],
         resume,
         null, null, null, [1], 1, null, null, 1, 0, null, null, null, null, null, [[0]], 1, null, null, null, null, null,
@@ -162,6 +205,8 @@ fn whatsapp(markdown: &str) -> String {
             }
             continue;
         }
+        let line = &without_citations(line);
+        let trimmed = line.trim();
         let indent = &line[..line.len() - line.trim_start().len()];
         let title = trimmed.trim_start_matches('#');
         lines.push(if title.len() < trimmed.len() && title.starts_with(' ') {
@@ -176,6 +221,17 @@ fn whatsapp(markdown: &str) -> String {
         lines.push("```".to_owned());
     }
     lines.join("\n").trim().to_owned()
+}
+
+/// Answers about a file carry marks like `[cite: 1]` that point nowhere outside the web page.
+fn without_citations(line: &str) -> String {
+    let mut out = line.to_owned();
+    while let Some(at) = out.find("[cite")
+        && let Some(end) = out[at..].find(']')
+    {
+        out.replace_range(at..=at + end, "");
+    }
+    out
 }
 
 type Mark = (&'static str, char);
@@ -272,7 +328,10 @@ mod tests {
         assert!(first[24][2].as_str().unwrap().ends_with("jawab kayak bajak laut"));
 
         session.resume = json!(["c_1", "r_1", "rc_1"]);
-        assert_eq!(request(&session)[2], session.resume);
+        session.files = json!([[["/id", 1, null, "image/png"], "a.png"]]);
+        assert_eq!(first[0][3], Value::Null);
+        let next = request(&session);
+        assert_eq!((&next[2], &next[0][3]), (&session.resume, &session.files));
     }
 
     #[test]
@@ -303,6 +362,8 @@ mod tests {
             ("satu\n\n---\n\ndua", "satu\n\ndua"),
             ("kucing\n\nhttp://googleusercontent.com/lmdx_content/AbC\n\nlagi?", "kucing\n\nlagi?"),
             ("```rust\nlet a = **b;\n\n\n# c\n```\nok", "```\nlet a = **b;\n\n\n# c\n```\nok"),
+            ("Namanya **Paijo**[cite: 1], umurnya 3 [cite: 1, 2].", "Namanya *Paijo*, umurnya 3 ."),
+            ("belum ditutup [cite: 1", "belum ditutup [cite: 1"),
             ("```\nputus", "```\nputus\n```"),
         ] {
             assert_eq!(whatsapp(markdown), expected, "{markdown}");
@@ -315,22 +376,48 @@ mod tests {
         assert!(!whatsapp(&nested).is_empty());
     }
 
+    #[test]
+    fn a_file_is_labelled_by_its_type() {
+        let kinds = ["image/webp", "video/mp4", "audio/ogg", "application/pdf", "text/plain", ""].map(file_kind);
+        assert_eq!(kinds, [1, 2, 4, 3, 3, 3]);
+    }
+
+    #[test]
+    #[ignore = "butuh internet"]
+    fn live_file_is_read_and_remembered() {
+        let key = "test:file";
+        let media = IncomingMedia {
+            bytes: b"Total penjualan Mei 4821 unit, manajer Sari.".to_vec(),
+            kind: crate::media_ops::SourceKind::Document,
+            mime: "text/plain; charset=utf-8".to_owned(),
+            filename: "laporan mei.txt".to_owned(),
+            is_animated: false,
+        };
+        let first = ask(key, "Berapa total penjualannya?", Some(&media)).unwrap();
+        println!("1: {first}");
+        assert!(first.contains("4821") || first.contains("4.821"));
+        assert!(!first.contains("[cite"));
+        let second = ask(key, "Siapa manajernya?", None).unwrap();
+        println!("2: {second}");
+        assert!(second.contains("Sari"));
+    }
+
     /// Talks to Google: `cargo test -p cel-wa gemini -- --ignored --nocapture`
     #[test]
     #[ignore = "butuh internet"]
     fn live_conversation_remembers_and_recovers() {
         let key = "test:live";
         reset(key, "Akhiri setiap jawaban dengan kata MEONG.");
-        let first = ask(key, "Halo, nama gw Budi.").unwrap();
+        let first = ask(key, "Halo, nama gw Budi.", None).unwrap();
         println!("1: {first}");
         assert!(first.contains("MEONG"));
-        let second = ask(key, "Nama gw siapa? Jawab satu kalimat.").unwrap();
+        let second = ask(key, "Nama gw siapa? Jawab satu kalimat.", None).unwrap();
         println!("2: {second}");
         assert!(second.contains("Budi"));
 
         // A conversation that belongs to another cookie is refused.
         save(key, Session { cookie: String::new(), ..load(key) });
-        let third = ask(key, "Sebutkan 2 keunggulan Rust dibanding Go, plus contoh kode pendek.").unwrap();
+        let third = ask(key, "Sebutkan 2 keunggulan Rust dibanding Go, plus contoh kode pendek.", None).unwrap();
         println!("3: {third}");
         assert!(third.contains("dimulai dari awal") && third.contains("MEONG"));
     }

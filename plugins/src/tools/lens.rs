@@ -6,7 +6,7 @@ use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
     aliases = ["lens", "glens", "googlelens"],
     category = "tools",
     usage = "[link foto] (kirim/reply foto)",
-    description = "Cari sebuah foto di Google Lens"
+    description = "Cari 5 situs yang memuat sebuah foto"
 )]
 fn handle_lens(ctx: &PluginContext) -> BotResult<()> {
     let has_media = ctx.msg.has_media || ctx.msg.quoted.as_ref().is_some_and(|q| q.has_media);
@@ -19,10 +19,10 @@ fn handle_lens(ctx: &PluginContext) -> BotResult<()> {
                 &format!("{} https://situs.com/foto.jpg", ctx.command),
             ],
             &[
-                "Bot membalas dengan link hasil pencarian, buka di browser.",
+                "Bot membalas dengan 5 situs teratas dari Yandex, plus link Google Lens.",
                 "Foto ditaruh di tmpfile.link selama 7 hari dan bisa dibuka siapa pun yang punya link-nya, jangan untuk foto rahasia.",
             ],
-            "Google Lens",
+            "Cari Asal Foto",
         ));
     }
     let _ = ctx.react("⏳");
