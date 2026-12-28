@@ -7,7 +7,7 @@ fn all_plugins_link_without_alias_collisions() {
     cel_plugins::link_all();
     let plugins = cel_plugin_api::all_plugins();
     assert!(
-        plugins.len() >= 29,
+        plugins.len() >= 31,
         "jumlah plugin ter-link kurang ({}), cek link_all() di plugins/src/lib.rs",
         plugins.len()
     );
@@ -42,7 +42,7 @@ fn cli_plugins_subcommand_reports_all_linked() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("{\"plugins\":29}"),
+        stdout.contains("{\"plugins\":31}"),
         "output tidak sesuai: {stdout}"
     );
 }

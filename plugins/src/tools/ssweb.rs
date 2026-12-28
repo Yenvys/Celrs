@@ -4,7 +4,7 @@ use cel_plugin_api::{BotError, BotResult, PluginContext, cel_plugin};
 #[cel_plugin(
     name = "ssweb",
     aliases = ["ssweb"],
-    category = "owner",
+    category = "tools",
     usage = "<link> [-hp|-full|-gelap|-pdf|-video|-el|-info]",
     description = "Foto situs: layar HP/laptop, seluruh halaman, PDF, atau video",
     owner_only = true

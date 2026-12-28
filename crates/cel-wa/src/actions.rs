@@ -339,6 +339,28 @@ impl BotActions for WaBotActions {
         ))
     }
 
+    fn make_scraper(&self, request: &str) -> BotResult<()> {
+        let made = crate::scraper::generate(request)?;
+        self.block_on(media_ops::send_doc(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+            made.code.into_bytes(),
+            "scrape.js",
+            "text/javascript",
+            Some(&made.caption),
+        ))
+    }
+
+    fn search_photo(&self, query: &str) -> BotResult<()> {
+        self.block_on(crate::lens::search_and_send(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+            query,
+        ))
+    }
+
     fn ocr_image(&self) -> BotResult<()> {
         self.block_on(crate::img_tools::ocr_and_send(
             &self.msg_ctx,

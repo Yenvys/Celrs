@@ -114,6 +114,16 @@ pub trait BotActions: Send + Sync {
             "foto situs tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    fn make_scraper(&self, _request: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "pembuat scraper tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    fn search_photo(&self, _query: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "Google Lens tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn ocr_image(&self) -> BotResult<()> {
         Err(cel_types::BotError::PluginExec(
             "OCR tidak tersedia di konteks ini".to_owned(),

@@ -1,7 +1,7 @@
 //! `.ssweb`: photographs a web page with Chromium, driven over the DevTools protocol.
 
 mod chrome;
-mod guard;
+pub(crate) mod guard;
 
 use crate::ban::BanState;
 use crate::media_ops::{run_ffmpeg_io, send_doc, send_media};
@@ -121,7 +121,7 @@ fn parse(raw: &str) -> Result<Request, String> {
     })
 }
 
-fn web_url(raw: &str) -> Result<String, String> {
+pub(crate) fn web_url(raw: &str) -> Result<String, String> {
     match raw.split_once("://") {
         Some((scheme, _)) if ["http", "https"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) => Ok(raw.to_owned()),
         // A "/" before "://" means it belongs to a link inside the link, not to a scheme.

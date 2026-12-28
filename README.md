@@ -76,7 +76,9 @@ Kalau isi `vendor/` diubah, buat ulang patch-nya.
 
 `cel-bot plugins` menampilkan semua command beserta aliasnya.
 
-* **Tools**: `.menu`, `.ping`, `.info`, `.convert`, `.hd`, `.ocr`, `.rvo`, `.tagall`
+* **Tools**: `.menu` / `.h`, `.ping`, `.info`, `.convert`, `.hd`, `.ocr`, `.rvo`, `.tagall`
+  * `.lens` `[link foto]` (kirim/reply foto): cari foto di Google Lens, dibalas dengan link hasilnya. Foto ditaruh di tmpfile.link selama 7 hari
+  * `.ssweb` `<link> [opsi]`: foto situs, khusus owner. Opsi bisa digabung: `-hp`, `-tablet`, `-full` (seluruh halaman), `-gelap`, `-info`, dan salah satu dari `-pdf`, `-video`, `-el <selector>`. Situs dibuka dengan profil kosong, dan alamat lokal ditolak
 * **Downloader**: `.dl`, `.play`, `.spotify`
 * **Sticker**: `.s`, `.sm`, `.sa`, `.qc`, `.crop`
 
@@ -86,7 +88,7 @@ Kalau isi `vendor/` diubah, buat ulang patch-nya.
 * `.defender` / `.def` / `.skip` / `.wl`: atur pertahanan anti-bug/virtex/flood dan whitelist
 * `.spyrvo` / `.autorvo` `<on|off|target>`: tangkap pesan view-once di semua chat dan kirim ke target
 * `.rfr`: pantau link referral Claude di Threads dan X. Dikirim ke chat owner kalau target belum diatur
-* `.ssweb` `<link> [opsi]`: foto situs. Opsi bisa digabung: `-hp`, `-tablet`, `-full` (seluruh halaman), `-gelap`, `-info`, dan salah satu dari `-pdf`, `-video`, `-el <selector>`. Situs dibuka dengan profil kosong, dan alamat lokal ditolak
+* `.scraper` `<url> | <instruksi> | [contoh_url]`: minta AI (OmegaTech, gratis tanpa key) membuat scraper Node.js untuk sebuah situs, dikirim sebagai `scrape.js`. Kodenya belum dites, jadi baca dulu sebelum dijalankan. Alamat lokal ditolak
 * `.clearsession` / `.cs` / `.prunedb`: bersihkan sesi & prekey SQLite usang
 * `.exec` / `.sh` / `$` `<command>`: jalankan shell (timeout `120 detik`, bisa dinaikkan sampai `600 detik`)
 * `.eval` / `>`: jalankan kode

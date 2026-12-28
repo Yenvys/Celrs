@@ -27,7 +27,7 @@ Dipilih 1: tidak memakan RAM saat menganggur, dan link tidak dikirim ke pihak la
 - `crates/cel-wa/src/ssweb/guard.rs`: proxy SOCKS5 di 127.0.0.1. Semua koneksi Chromium lewat sini. Proxy yang mencari alamat domain dan hanya menyambung ke IP publik, jadi redirect, iframe, websocket dan DNS yang berubah-ubah ikut terjaga.
 - `crates/cel-wa/src/ssweb/chrome.rs`: menyalakan dan mematikan Chromium, serta mengirim perintah DevTools lewat websocket.
 - `crates/cel-wa/src/ssweb/mod.rs`: membaca opsi, memotret, mengirim hasil.
-- `plugins/src/owner/ssweb.rs`: command `ssweb`, `owner_only`.
+- `plugins/src/tools/ssweb.rs`: command `ssweb`, `owner_only`.
 
 ## Aturan
 

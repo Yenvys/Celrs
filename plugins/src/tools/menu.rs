@@ -13,7 +13,7 @@ fn matches_category(cat: CommandCategory, filter: &str) -> bool {
 
 #[cel_plugin(
     name = "menu",
-    aliases = ["menu", "help"],
+    aliases = ["menu", "help", "h"],
     category = "tools",
     usage = "[kategori]",
     description = "Menampilkan daftar perintah bot (dukung filter kategori)"
