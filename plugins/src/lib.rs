@@ -9,6 +9,7 @@ pub fn link_all() {
     std::hint::black_box(&downloader::play::PLUGIN_PLAY);
     std::hint::black_box(&downloader::spotify::PLUGIN_SPOTIFY);
     std::hint::black_box(&tools::convert::PLUGIN_CONVERT);
+    std::hint::black_box(&tools::gemini::PLUGIN_GEMINI);
     std::hint::black_box(&tools::hd::PLUGIN_HD);
     std::hint::black_box(&tools::info::PLUGIN_INFO);
     std::hint::black_box(&tools::lens::PLUGIN_LENS);

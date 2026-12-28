@@ -1,4 +1,5 @@
 pub mod convert;
+pub mod gemini;
 pub mod hd;
 pub mod info;
 pub mod lens;

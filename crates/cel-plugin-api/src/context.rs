@@ -119,6 +119,18 @@ pub trait BotActions: Send + Sync {
             "pembuat scraper tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    /// `who` keeps the conversations of different people in one chat apart.
+    fn ask_gemini(&self, _who: &str, _question: &str) -> BotResult<String> {
+        Err(cel_types::BotError::PluginExec(
+            "Gemini tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    /// Starts a new conversation that follows `instruction`, which may be empty.
+    fn reset_gemini(&self, _who: &str, _instruction: &str) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "Gemini tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn search_photo(&self, _query: &str) -> BotResult<()> {
         Err(cel_types::BotError::PluginExec(
             "Google Lens tidak tersedia di konteks ini".to_owned(),

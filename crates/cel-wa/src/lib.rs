@@ -6,6 +6,7 @@ pub mod convertio;
 pub mod dedup;
 pub mod defender;
 pub mod downloader;
+pub mod gemini;
 pub mod identity;
 pub mod img_fx;
 pub mod img_tools;

@@ -74,6 +74,10 @@ impl WaBotActions {
         jid.to_owned()
     }
 
+    fn gemini_key(&self, who: &str) -> String {
+        sticker::session_key(&self.msg_ctx.info.source.chat.to_string(), who)
+    }
+
     fn send_reply(&self, payload: wa::Message) -> BotResult<SendResult> {
         let chat = &self.msg_ctx.info.source.chat;
         self.block_on(send_checked(&self.msg_ctx, &self.throttle, &self.ban, chat, payload))
@@ -350,6 +354,15 @@ impl BotActions for WaBotActions {
             "text/javascript",
             Some(&made.caption),
         ))
+    }
+
+    fn ask_gemini(&self, who: &str, question: &str) -> BotResult<String> {
+        crate::gemini::ask(&self.gemini_key(who), question)
+    }
+
+    fn reset_gemini(&self, who: &str, instruction: &str) -> BotResult<()> {
+        crate::gemini::reset(&self.gemini_key(who), instruction);
+        Ok(())
     }
 
     fn search_photo(&self, query: &str) -> BotResult<()> {
