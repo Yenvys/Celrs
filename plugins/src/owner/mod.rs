@@ -13,9 +13,7 @@ pub mod mode;
 pub mod prefix;
 pub mod restart;
 pub mod rfr;
-pub mod scraper;
 pub mod spyrvo;
-pub mod tosnippet;
 pub mod vps;
 
 const CHUNK_CHARS: usize = 60_000;

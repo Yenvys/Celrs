@@ -114,11 +114,6 @@ pub trait BotActions: Send + Sync {
             "foto situs tidak tersedia di konteks ini".to_owned(),
         ))
     }
-    fn make_scraper(&self, _request: &str) -> BotResult<()> {
-        Err(cel_types::BotError::PluginExec(
-            "pembuat scraper tidak tersedia di konteks ini".to_owned(),
-        ))
-    }
     /// `who` keeps the conversations of different people in one chat apart. `with_media` adds the sent
     /// or quoted file to the question.
     fn ask_gemini(&self, _who: &str, _question: &str, _with_media: bool) -> BotResult<String> {
@@ -170,12 +165,6 @@ pub trait BotActions: Send + Sync {
     fn send_local_file(&self, _path: &str, _caption: Option<&str>) -> BotResult<()> {
         Err(cel_types::BotError::PluginExec(
             "pengiriman file lokal tidak tersedia di konteks ini".to_owned(),
-        ))
-    }
-    /// Sends code as a coloured box. Not every phone shows it.
-    fn send_code(&self, _title: &str, _language: &str, _code: &str) -> BotResult<()> {
-        Err(cel_types::BotError::PluginExec(
-            "kotak kode tidak tersedia di konteks ini".to_owned(),
         ))
     }
     fn save_quoted_media(&self, _dest_path: &str) -> BotResult<(String, usize)> {

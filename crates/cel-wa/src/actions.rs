@@ -343,19 +343,6 @@ impl BotActions for WaBotActions {
         ))
     }
 
-    fn make_scraper(&self, request: &str) -> BotResult<()> {
-        let made = crate::scraper::generate(request)?;
-        self.block_on(media_ops::send_doc(
-            &self.msg_ctx,
-            &self.throttle,
-            &self.ban,
-            made.code.into_bytes(),
-            "scrape.js",
-            "text/javascript",
-            Some(&made.caption),
-        ))
-    }
-
     fn ask_gemini(&self, who: &str, question: &str, with_media: bool) -> BotResult<String> {
         let media = if with_media {
             Some(self.block_on(media_ops::download_target_media(&self.msg_ctx))?)
@@ -454,10 +441,6 @@ impl BotActions for WaBotActions {
             "application/octet-stream",
             caption,
         ))
-    }
-
-    fn send_code(&self, title: &str, language: &str, code: &str) -> BotResult<()> {
-        self.send_reply(crate::code_box::message(title, language, code)).map(|_| ())
     }
 
     fn save_quoted_media(&self, dest_path: &str) -> BotResult<(String, usize)> {

@@ -2,7 +2,6 @@
 
 pub mod actions;
 pub mod ban;
-mod code_box;
 pub mod convertio;
 pub mod dedup;
 pub mod defender;
@@ -17,7 +16,6 @@ pub mod retry_quarantine;
 pub mod roster;
 pub mod runner;
 pub mod serializer;
-pub mod scraper;
 pub mod session_cleanup;
 pub mod ssweb;
 pub mod sticker;

@@ -89,8 +89,6 @@ Kalau isi `vendor/` diubah, buat ulang patch-nya.
 * `.defender` / `.def` / `.skip` / `.wl`: atur pertahanan anti-bug/virtex/flood dan whitelist
 * `.spyrvo` / `.autorvo` `<on|off|target>`: tangkap pesan view-once di semua chat dan kirim ke target
 * `.rfr`: pantau link referral Claude di Threads dan X. Dikirim ke chat owner kalau target belum diatur
-* `.scraper` `<url> | <instruksi> | [contoh_url]`: minta AI (OmegaTech, gratis tanpa key) membuat scraper Node.js untuk sebuah situs, dikirim sebagai `scrape.js`. Kodenya belum dites, jadi baca dulu sebelum dijalankan. Alamat lokal ditolak
-* `.tosnippet` `<fitur> [-kotak]`: jadikan kode sebuah fitur satu file yang bisa dibagikan, lengkap dengan cara pasangnya. `-kotak` mengirim kode command-nya sebagai kotak kode, masih percobaan dan belum tentu muncul di semua HP
 * `.clearsession` / `.cs` / `.prunedb`: bersihkan sesi & prekey SQLite usang
 * `.exec` / `.sh` / `$` `<command>`: jalankan shell (timeout `120 detik`, bisa dinaikkan sampai `600 detik`)
 * `.eval` / `>`: jalankan kode

@@ -55,11 +55,7 @@ fn collect_cookies(headers: &ureq::http::HeaderMap) -> Vec<String> {
 }
 
 pub fn get_text(url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> {
-    get_text_with(agent(), url, headers)
-}
-
-pub(crate) fn get_text_with(agent: &Agent, url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> {
-    let mut req = agent.get(url).header("User-Agent", DEFAULT_UA);
+    let mut req = agent().get(url).header("User-Agent", DEFAULT_UA);
     for &(k, v) in headers {
         req = req.header(k, v);
     }
