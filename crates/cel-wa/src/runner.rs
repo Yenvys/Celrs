@@ -349,7 +349,8 @@ fn spawn_claude_watcher(
 
             let now_inst = Instant::now();
             let try_threads = !threads_backoff.is_cooling_down(now_inst);
-            let try_x = x_watch::is_configured() && !x_backoff.is_cooling_down(now_inst);
+            let logins = state.rfr_logins();
+            let try_x = x_watch::is_configured(&logins) && !x_backoff.is_cooling_down(now_inst);
             if !try_threads && !try_x {
                 continue;
             }
@@ -361,7 +362,7 @@ fn spawn_claude_watcher(
                 let mut threads_outcome: Option<Result<(), String>> = None;
                 let mut x_outcome: Option<Result<(), String>> = None;
                 if try_threads {
-                    match threads_watch::fetch_recent_referrals() {
+                    match threads_watch::fetch_recent_referrals(&logins) {
                         Ok(items) => {
                             threads_outcome = Some(Ok(()));
                             for h in items {
@@ -376,7 +377,7 @@ fn spawn_claude_watcher(
                     }
                 }
                 if try_x {
-                    match x_watch::fetch_recent_referrals(&data_dir) {
+                    match x_watch::fetch_recent_referrals(&data_dir, &logins) {
                         Ok(items) => {
                             x_outcome = Some(Ok(()));
                             for h in items {

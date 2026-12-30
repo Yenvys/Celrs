@@ -9,6 +9,7 @@ use crate::downloader::http::{
 };
 use cel_core::unix_now_secs;
 use cel_plugin_api::{BotError, BotResult};
+use cel_store::RfrLogins;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -58,7 +59,10 @@ pub(crate) fn is_rate_limit_message(msg: &str) -> bool {
         || lower.contains("please wait")
 }
 
-fn configured_threads_cookie() -> Option<String> {
+fn configured_threads_cookie(logins: &RfrLogins) -> Option<String> {
+    if !logins.threads_cookie.is_empty() {
+        return Some(logins.threads_cookie.clone());
+    }
     if let Some(raw) = env_non_empty("THREADS_COOKIE") {
         return Some(raw);
     }
@@ -71,9 +75,9 @@ fn configured_threads_cookie() -> Option<String> {
     })
 }
 
-pub fn status_label() -> &'static str {
+pub fn status_label(logins: &RfrLogins) -> &'static str {
     let has_relay = env_non_empty("RFR_RELAY_URL").is_some();
-    let has_cookie = configured_threads_cookie().is_some();
+    let has_cookie = configured_threads_cookie(logins).is_some();
     match (has_relay, has_cookie) {
         (true, true) => "AKTIF (Relay + Cookie)",
         (true, false) => "AKTIF (Relay)",
@@ -124,19 +128,26 @@ fn find_cookie_value<'a>(cookie_header: &'a str, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
-pub fn fetch_recent_referrals() -> BotResult<Vec<ClaudeReferralHit>> {
+pub fn fetch_recent_referrals(logins: &RfrLogins) -> BotResult<Vec<ClaudeReferralHit>> {
     if let Some(relay_url) = env_non_empty("RFR_RELAY_URL") {
-        return fetch_via_relay(&relay_url);
+        return fetch_via_relay(&relay_url, logins);
     }
-    fetch_via_direct()
+    fetch_via_direct(logins)
 }
 
-fn fetch_via_relay(relay_url: &str) -> BotResult<Vec<ClaudeReferralHit>> {
+/// Whether Threads accepted the login in the last search. With a dead login the search still works, but
+/// as a visitor. `None` when a relay did the search.
+pub(crate) fn logged_in() -> Option<bool> {
+    let session = THREADS_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    session.as_ref().map(|s| s.fb_dtsg.is_some())
+}
+
+fn fetch_via_relay(relay_url: &str, logins: &RfrLogins) -> BotResult<Vec<ClaudeReferralHit>> {
     let mut payload = serde_json::json!({
         "query": SEARCH_QUERY,
         "recent": 1,
     });
-    if let Some(cookie) = configured_threads_cookie() {
+    if let Some(cookie) = configured_threads_cookie(logins) {
         payload["cookie"] = Value::String(cookie);
     }
 
@@ -185,8 +196,8 @@ fn parse_relay_hits(arr: &[Value]) -> BotResult<Vec<ClaudeReferralHit>> {
     Ok(hits)
 }
 
-fn fetch_via_direct() -> BotResult<Vec<ClaudeReferralHit>> {
-    let cookie_key = configured_threads_cookie();
+fn fetch_via_direct(logins: &RfrLogins) -> BotResult<Vec<ClaudeReferralHit>> {
+    let cookie_key = configured_threads_cookie(logins);
     let now = unix_now_secs();
 
     let cached = {

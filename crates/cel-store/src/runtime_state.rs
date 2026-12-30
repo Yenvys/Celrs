@@ -36,6 +36,22 @@ impl Default for ClaudeSettings {
     }
 }
 
+/// Logins set with `.rfr x set` and `.rfr t set`. An empty one means the value in `.env` is used.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RfrLogins {
+    pub x_auth_token: String,
+    pub x_ct0: String,
+    pub threads_cookie: String,
+}
+
+/// Keeps the logins out of logs.
+impl std::fmt::Debug for RfrLogins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RfrLogins(..)")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
     pub mode: BotMode,
@@ -59,6 +75,8 @@ pub struct PersistedState {
     pub claude_watch_seen: Vec<String>,
     #[serde(default)]
     pub claude: ClaudeSettings,
+    #[serde(default)]
+    pub rfr_logins: RfrLogins,
 }
 
 impl Default for PersistedState {
@@ -75,6 +93,7 @@ impl Default for PersistedState {
             claude_watch_target: None,
             claude_watch_seen: Vec::new(),
             claude: ClaudeSettings::default(),
+            rfr_logins: RfrLogins::default(),
         }
     }
 }
@@ -267,6 +286,14 @@ impl RuntimeState {
         self.update_and_save(|s| change(&mut s.claude))
     }
 
+    pub fn rfr_logins(&self) -> RfrLogins {
+        self.inner.read().map(|g| g.rfr_logins.clone()).unwrap_or_default()
+    }
+
+    pub fn update_rfr_logins(&self, change: impl FnOnce(&mut RfrLogins)) -> BotResult<()> {
+        self.update_and_save(|s| change(&mut s.rfr_logins))
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -283,7 +310,7 @@ fn save_atomic(path: &Path, state: &PersistedState) -> BotResult<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
-    // The file holds the claude.ai login.
+    // The file holds the claude.ai, X and Threads logins.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

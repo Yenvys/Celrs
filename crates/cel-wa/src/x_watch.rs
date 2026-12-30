@@ -1,11 +1,12 @@
 //! X (Twitter) live-search watcher via Lightpanda (`--cookie` + `--dump html`).
 //!
-//! Automatically runs when both `X_AUTH_TOKEN` and `X_CT0` env vars are set and
+//! Automatically runs when a login is set (`.rfr x set`, or `X_AUTH_TOKEN` and `X_CT0` in `.env`) and
 //! a `lightpanda` binary is available (`LIGHTPANDA_BIN`, `/usr/local/bin/lightpanda`, or `PATH`).
 
 use crate::downloader::http::resolve_redirect_url;
 use crate::threads_watch::{ClaudeReferralHit, env_non_empty, extract_claude_referrals};
 use cel_plugin_api::{BotError, BotResult};
+use cel_store::RfrLogins;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,18 +41,29 @@ pub fn lightpanda_bin() -> Option<PathBuf> {
     None
 }
 
-pub fn is_configured() -> bool {
-    env_non_empty("X_AUTH_TOKEN").is_some()
-        && env_non_empty("X_CT0").is_some()
-        && lightpanda_bin().is_some()
+/// `auth_token` and `ct0`, from `.rfr x set` or else from `.env`.
+pub(crate) fn login(logins: &RfrLogins) -> Option<(String, String)> {
+    if !logins.x_auth_token.is_empty() && !logins.x_ct0.is_empty() {
+        return Some((logins.x_auth_token.clone(), logins.x_ct0.clone()));
+    }
+    Some((env_non_empty("X_AUTH_TOKEN")?, env_non_empty("X_CT0")?))
 }
 
-pub fn status_label() -> &'static str {
-    let has_cookies = env_non_empty("X_AUTH_TOKEN").is_some() && env_non_empty("X_CT0").is_some();
+/// The saved cookies hold the previous login, which would win over a new `ct0`.
+pub(crate) fn forget_cookies(data_dir: &Path) {
+    let _ = fs::remove_file(data_dir.join("x_cookies.json"));
+}
+
+pub fn is_configured(logins: &RfrLogins) -> bool {
+    login(logins).is_some() && lightpanda_bin().is_some()
+}
+
+pub fn status_label(logins: &RfrLogins) -> &'static str {
+    let has_cookies = login(logins).is_some();
     let has_bin = lightpanda_bin().is_some();
     match (has_cookies, has_bin) {
         (true, true) => "AKTIF (Lightpanda)",
-        (false, true) => "OFF (isi X_AUTH_TOKEN & X_CT0 di .env)",
+        (false, true) => "OFF (pasang dengan .rfr x set)",
         (true, false) => "OFF (binary lightpanda tidak ditemukan)",
         (false, false) => "OFF (belum ada cookie X & lightpanda)",
     }
@@ -134,12 +146,8 @@ impl Drop for JarGuard {
     }
 }
 
-pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHit>> {
-    let (Some(auth_token), Some(ct0), Some(bin)) = (
-        env_non_empty("X_AUTH_TOKEN"),
-        env_non_empty("X_CT0"),
-        lightpanda_bin(),
-    ) else {
+pub fn fetch_recent_referrals(data_dir: &Path, logins: &RfrLogins) -> BotResult<Vec<ClaudeReferralHit>> {
+    let (Some((auth_token, ct0)), Some(bin)) = (login(logins), lightpanda_bin()) else {
         return Ok(Vec::new());
     };
 
@@ -182,7 +190,7 @@ pub fn fetch_recent_referrals(data_dir: &Path) -> BotResult<Vec<ClaudeReferralHi
     let html = String::from_utf8_lossy(&stdout_buf);
     if html.contains("jf/onboarding/web") || html.contains("Continue with phone") {
         return Err(BotError::Download(
-            "sesi cookie X tidak valid / perlu login ulang (X_AUTH_TOKEN & X_CT0)".to_owned(),
+            "login X sudah mati, pasang yang baru dengan .rfr x set".to_owned(),
         ));
     }
 

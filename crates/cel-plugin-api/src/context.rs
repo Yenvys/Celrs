@@ -208,6 +208,18 @@ pub trait BotActions: Send + Sync {
     fn claude_watch_x_status(&self) -> &'static str {
         "OFF"
     }
+    /// Deletes the message of the command for everyone.
+    fn delete_command(&self) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "hapus pesan tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    /// Tries a login for X (`is_x`) or Threads, and saves it when it works.
+    fn set_rfr_login(&self, _is_x: bool, _raw: &str) -> BotResult<String> {
+        Err(cel_types::BotError::PluginExec(
+            "pengaturan login RFR tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn claude_watch_check(&self) -> String {
         "Diagnostik RFR tidak tersedia di konteks ini.".to_owned()
     }

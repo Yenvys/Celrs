@@ -92,7 +92,7 @@ Kalau isi `vendor/` diubah, buat ulang patch-nya.
 * `.prefix` / `.setprefix`: ubah prefix command
 * `.defender` / `.def` / `.skip` / `.wl`: atur pertahanan anti-bug/virtex/flood dan whitelist
 * `.spyrvo` / `.autorvo` `<on|off|target>`: tangkap pesan view-once di semua chat dan kirim ke target
-* `.rfr`: pantau link referral Claude di Threads dan X. Dikirim ke chat owner kalau target belum diatur
+* `.rfr`: pantau link referral Claude di Threads dan X. Dikirim ke chat owner kalau target belum diatur. Login dipasang dengan `.rfr x set <auth_token> <ct0>` dan `.rfr t set <sessionid>`, cuma di chat ke nomor sendiri. Pesannya langsung dihapus, login-nya disimpan di `data/state.json` dan dipakai menggantikan yang di `.env`
 * `.clearsession` / `.cs` / `.prunedb`: bersihkan sesi & prekey SQLite usang
 * `.exec` / `.sh` / `$` `<command>`: jalankan shell (timeout `120 detik`, bisa dinaikkan sampai `600 detik`)
 * `.eval` / `>`: jalankan kode

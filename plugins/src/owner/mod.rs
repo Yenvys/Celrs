@@ -57,6 +57,9 @@ pub(crate) mod testing {
         pub replies: Mutex<Vec<String>>,
         /// Contents of the files that were sent.
         pub files: Mutex<Vec<Vec<u8>>>,
+        /// Whether it is for X, and the text it was read from.
+        pub logins: Mutex<Vec<(bool, String)>>,
+        pub deleted: Mutex<u32>,
     }
 
     impl BotActions for Recorder {
@@ -73,6 +76,14 @@ pub(crate) mod testing {
         fn send_local_file(&self, path: &str, _caption: Option<&str>) -> BotResult<()> {
             self.files.lock().unwrap().push(std::fs::read(path)?);
             Ok(())
+        }
+        fn delete_command(&self) -> BotResult<()> {
+            *self.deleted.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn set_rfr_login(&self, is_x: bool, raw: &str) -> BotResult<String> {
+            self.logins.lock().unwrap().push((is_x, raw.to_owned()));
+            Ok("terpasang".to_owned())
         }
         fn bot_name(&self) -> &str {
             "CelRustTest"

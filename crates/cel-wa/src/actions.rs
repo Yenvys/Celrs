@@ -516,11 +516,60 @@ impl BotActions for WaBotActions {
     }
 
     fn claude_watch_threads_status(&self) -> &'static str {
-        crate::threads_watch::status_label()
+        crate::threads_watch::status_label(&self.state.rfr_logins())
     }
 
     fn claude_watch_x_status(&self) -> &'static str {
-        crate::x_watch::status_label()
+        crate::x_watch::status_label(&self.state.rfr_logins())
+    }
+
+    fn delete_command(&self) -> BotResult<()> {
+        let message = self.msg_ctx.message_ref().map_err(|e| BotError::WhatsApp(e.to_string()))?;
+        self.block_on(self.msg_ctx.revoke_message(&message))
+            .map(|_| ())
+            .map_err(|e| BotError::WhatsApp(e.to_string()))
+    }
+
+    fn set_rfr_login(&self, is_x: bool, raw: &str) -> BotResult<String> {
+        let fail = |why: &str| Err(BotError::PluginExec(format!("{why} Login yang lama tidak diubah.")));
+        let mut logins = self.state.rfr_logins();
+        let source = if is_x { "X" } else { "Threads" };
+        let result = if is_x {
+            let (auth_token, ct0) = crate::rfr_login::parse_x(raw);
+            let Some(auth_token) = auth_token else {
+                return fail("_auth_token_ X tidak ketemu, isinya 40 huruf dan angka.");
+            };
+            let known = || crate::x_watch::login(&logins).map(|(_, ct0)| ct0);
+            let Some(ct0) = ct0.or_else(known) else {
+                return fail("_ct0_ juga perlu: _rfr x set <auth_token> <ct0>_.");
+            };
+            (logins.x_auth_token, logins.x_ct0) = (auth_token, ct0);
+            if !crate::x_watch::is_configured(&logins) {
+                return fail("Program lightpanda tidak ada di server.");
+            }
+            crate::x_watch::forget_cookies(&self.cfg.data_dir);
+            crate::x_watch::fetch_recent_referrals(&self.cfg.data_dir, &logins)
+        } else {
+            let Some(cookie) = crate::rfr_login::parse_threads(raw) else {
+                return fail("_sessionid_ Threads tidak ketemu.");
+            };
+            logins.threads_cookie = cookie;
+            crate::threads_watch::fetch_recent_referrals(&logins)
+        };
+
+        // A login that does not work would stop a search that does.
+        let hits = match result {
+            Ok(hits) => hits.len(),
+            Err(err) => return fail(&format!("Login {source} yang baru gagal dites: {err}.")),
+        };
+        if !is_x && crate::threads_watch::logged_in() == Some(false) {
+            return fail("Login itu ditolak Threads.");
+        }
+        self.state.update_rfr_logins(|saved| *saved = logins)?;
+        // Also ends the pause that follows failed searches.
+        self.claude_wake.notify_one();
+        let watcher = if self.state.claude_watch() { "" } else { "\n> Pemantaunya masih mati, nyalakan dengan _rfr on_." };
+        Ok(format!("Login *{source}* terpasang dan jalan, ketemu {hits} referral.{watcher}"))
     }
 
     fn claude_watch_check(&self) -> String {
@@ -541,12 +590,13 @@ impl BotActions for WaBotActions {
             Err(err) => format!("GAGAL · {err}"),
         };
 
-        let threads_mode = crate::threads_watch::status_label();
-        let threads_line = format_hits(crate::threads_watch::fetch_recent_referrals());
-        let x_line = if crate::x_watch::is_configured() {
-            format_hits(crate::x_watch::fetch_recent_referrals(&self.cfg.data_dir))
+        let logins = self.state.rfr_logins();
+        let threads_mode = crate::threads_watch::status_label(&logins);
+        let threads_line = format_hits(crate::threads_watch::fetch_recent_referrals(&logins));
+        let x_line = if crate::x_watch::is_configured(&logins) {
+            format_hits(crate::x_watch::fetch_recent_referrals(&self.cfg.data_dir, &logins))
         } else {
-            crate::x_watch::status_label().to_owned()
+            crate::x_watch::status_label(&logins).to_owned()
         };
         let target = self.claude_watch_target();
         let seen = self.state.claude_watch_seen_count();

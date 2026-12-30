@@ -15,6 +15,7 @@ pub mod lens;
 pub mod media_ops;
 pub mod retry_quarantine;
 pub mod roster;
+mod rfr_login;
 pub mod runner;
 pub mod serializer;
 pub mod session_cleanup;
