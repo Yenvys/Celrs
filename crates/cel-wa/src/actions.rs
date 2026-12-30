@@ -1,8 +1,10 @@
 use crate::ban::BanState;
+use crate::claude;
 use crate::defender::DefenseRuntime;
 use crate::downloader;
 use crate::downloader::media::{send_checked, send_guarded};
 use crate::media_ops;
+use crate::serializer::message_has_media;
 use crate::session_cleanup;
 use crate::sticker;
 use crate::throttle::SendThrottle;
@@ -10,7 +12,7 @@ use crate::view_once;
 use cel_core::{BotConfig, normalize_digits};
 use cel_plugin_api::{
     BotActions, BotError, BotMode, BotResult, DefenseConfig, DefenseStatus, DownloadTarget,
-    RuntimeSnapshot,
+    QuotedMessage, RuntimeSnapshot,
 };
 use cel_store::RuntimeState;
 use std::sync::Arc;
@@ -354,6 +356,28 @@ impl BotActions for WaBotActions {
 
     fn reset_gemini(&self, who: &str, instruction: &str) -> BotResult<()> {
         crate::gemini::reset(&self.gemini_key(who), instruction);
+        Ok(())
+    }
+
+    fn ask_claude(&self, request: &str, quoted: Option<&QuotedMessage>) -> BotResult<()> {
+        // Claude already knows its own answers.
+        let quoted_text = quoted.filter(|q| !claude::is_answer(&q.id)).map_or("", |q| q.body.trim());
+        let answer = claude::run(&self.state, request, quoted_text, || {
+            let own = &self.msg_ctx.message;
+            let quoted = own.context_info().and_then(|ci| ci.quoted_message.as_option());
+            let source = std::iter::once(&**own).chain(quoted).find(|m| message_has_media(m));
+            source.map(|m| self.block_on(media_ops::download_media(&self.msg_ctx, m))).transpose()
+        })?;
+
+        let payload = wa::Message::text_with_context(&answer.text, self.msg_ctx.build_quote_context());
+        let sent = self.send_reply(payload)?;
+        if answer.from_claude {
+            claude::remember_answer(sent.message_id.to_string());
+        }
+        for file in answer.files {
+            let (name, mime) = (&file.name, &file.mime);
+            self.block_on(media_ops::send_doc(&self.msg_ctx, &self.throttle, &self.ban, file.bytes, name, mime, None))?;
+        }
         Ok(())
     }
 

@@ -8,6 +8,34 @@ use std::time::Instant;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The owner's claude.ai login and the choices for `.claude`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeSettings {
+    pub cookie: String,
+    pub org: String,
+    pub chat: String,
+    pub model: String,
+    pub effort: String,
+    pub thinking: bool,
+    /// Whether the active conversation already got the writing instructions.
+    pub briefed: bool,
+}
+
+impl Default for ClaudeSettings {
+    fn default() -> Self {
+        Self {
+            cookie: String::new(),
+            org: String::new(),
+            chat: String::new(),
+            model: "claude-haiku-5-5".to_owned(),
+            effort: "low".to_owned(),
+            thinking: false,
+            briefed: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
     pub mode: BotMode,
@@ -29,6 +57,8 @@ pub struct PersistedState {
     pub claude_watch_target: Option<String>,
     #[serde(default)]
     pub claude_watch_seen: Vec<String>,
+    #[serde(default)]
+    pub claude: ClaudeSettings,
 }
 
 impl Default for PersistedState {
@@ -44,6 +74,7 @@ impl Default for PersistedState {
             claude_watch: false,
             claude_watch_target: None,
             claude_watch_seen: Vec::new(),
+            claude: ClaudeSettings::default(),
         }
     }
 }
@@ -228,6 +259,14 @@ impl RuntimeState {
         save_atomic(&self.path, &guard)
     }
 
+    pub fn claude(&self) -> ClaudeSettings {
+        self.inner.read().map(|g| g.claude.clone()).unwrap_or_default()
+    }
+
+    pub fn update_claude(&self, change: impl FnOnce(&mut ClaudeSettings)) -> BotResult<()> {
+        self.update_and_save(|s| change(&mut s.claude))
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
     }
@@ -243,6 +282,12 @@ fn save_atomic(path: &Path, state: &PersistedState) -> BotResult<()> {
     if let Err(err) = fs::write(&tmp, json) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
+    }
+    // The file holds the claude.ai login.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);

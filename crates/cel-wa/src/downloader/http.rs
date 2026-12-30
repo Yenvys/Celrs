@@ -42,7 +42,7 @@ pub struct TextResponse {
     pub body: String,
 }
 
-fn collect_cookies(headers: &ureq::http::HeaderMap) -> Vec<String> {
+pub(crate) fn collect_cookies(headers: &ureq::http::HeaderMap) -> Vec<String> {
     headers
         .get_all("set-cookie")
         .iter()

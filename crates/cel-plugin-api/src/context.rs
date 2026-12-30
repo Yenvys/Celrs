@@ -1,6 +1,6 @@
 use cel_types::{
     BotMode, BotResult, DefenseConfig, DefenseStatus, DownloadTarget, IncomingMessage, PluginMeta,
-    YoutubeFormat,
+    QuotedMessage, YoutubeFormat,
 };
 use std::sync::Arc;
 
@@ -125,6 +125,12 @@ pub trait BotActions: Send + Sync {
     fn reset_gemini(&self, _who: &str, _instruction: &str) -> BotResult<()> {
         Err(cel_types::BotError::PluginExec(
             "Gemini tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
+    /// Runs a setting of `.claude`, or asks Claude and sends the answer with the files it made.
+    fn ask_claude(&self, _request: &str, _quoted: Option<&QuotedMessage>) -> BotResult<()> {
+        Err(cel_types::BotError::PluginExec(
+            "Claude tidak tersedia di konteks ini".to_owned(),
         ))
     }
     fn search_photo(&self, _query: &str) -> BotResult<()> {

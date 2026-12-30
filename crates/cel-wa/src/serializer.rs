@@ -38,7 +38,7 @@ fn extract_proto_text(msg: &wa::Message) -> Option<String> {
     None
 }
 
-fn message_has_media(msg: &wa::Message) -> bool {
+pub(crate) fn message_has_media(msg: &wa::Message) -> bool {
     let base = msg.get_base_message();
     base.image_message.is_set()
         || base.video_message.is_set()

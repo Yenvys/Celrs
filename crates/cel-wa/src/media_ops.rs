@@ -219,7 +219,11 @@ pub async fn download_target_media(msg_ctx: &MessageContext) -> BotResult<Incomi
         .context_info()
         .and_then(|ci| ci.quoted_message.as_option())
         .unwrap_or(&msg_ctx.message);
-    let base = candidate.get_base_message();
+    download_media(msg_ctx, candidate).await
+}
+
+pub(crate) async fn download_media(msg_ctx: &MessageContext, message: &wa::Message) -> BotResult<IncomingMedia> {
+    let base = message.get_base_message();
 
     if let Some(img) = base.image_message.as_option() {
         let bytes = msg_ctx

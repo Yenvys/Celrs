@@ -715,7 +715,7 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                         return;
                     }
 
-                    let Ok(incoming) = build_incoming(&ctx, &cfg, &roster, received_at).await else {
+                    let Ok(mut incoming) = build_incoming(&ctx, &cfg, &roster, received_at).await else {
                         return;
                     };
                     if cfg.auto_read && !ctx.info.source.is_from_me {
@@ -732,6 +732,8 @@ pub async fn run_bot(cfg: Arc<BotConfig>, state: Arc<RuntimeState>) -> ShutdownR
                     {
                         return;
                     }
+                    let (prefixes, no_prefix) = state.effective_prefixes(&cfg.prefixes, cfg.no_prefix);
+                    crate::claude::continue_from_reply(&mut incoming, &prefixes, no_prefix);
                     let actions = Arc::new(WaBotActions::new(
                         ctx,
                         Arc::clone(&cfg),

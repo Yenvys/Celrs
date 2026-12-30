@@ -95,7 +95,7 @@ pub(crate) fn ask(key: &str, question: &str, media: Option<&IncomingMedia>) -> B
     let (text, resume) = answer.ok_or_else(|| BotError::PluginExec(refusal(&response)))?;
     session.resume = resume;
     save(key, session);
-    Ok(whatsapp(&text) + note)
+    Ok(whatsapp(&text, &MARKS) + note)
 }
 
 /// Google keeps the file for a day and answers with the name it goes by.
@@ -182,8 +182,8 @@ fn refusal(response: &TextResponse) -> String {
     }
 }
 
-/// Rewrites Markdown the way WhatsApp spells it. Code blocks stay as they are.
-fn whatsapp(markdown: &str) -> String {
+/// Rewrites Markdown the way WhatsApp spells it, using `marks` for emphasis. Code blocks stay as they are.
+pub(crate) fn whatsapp(markdown: &str, marks: &[Mark]) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut in_code = false;
     for line in markdown.lines() {
@@ -210,11 +210,11 @@ fn whatsapp(markdown: &str) -> String {
         let indent = &line[..line.len() - line.trim_start().len()];
         let title = trimmed.trim_start_matches('#');
         lines.push(if title.len() < trimmed.len() && title.starts_with(' ') {
-            format!("*{}*", inline(title.trim(), &MARKS).replace('*', ""))
+            format!("*{}*", inline(title.trim(), marks).replace('*', ""))
         } else if let Some(item) = trimmed.strip_prefix("* ") {
-            format!("{indent}- {}", inline(item.trim_start(), &MARKS))
+            format!("{indent}- {}", inline(item.trim_start(), marks))
         } else {
-            format!("{indent}{}", inline(trimmed, &MARKS))
+            format!("{indent}{}", inline(trimmed, marks))
         });
     }
     if in_code {
@@ -366,14 +366,14 @@ mod tests {
             ("belum ditutup [cite: 1", "belum ditutup [cite: 1"),
             ("```\nputus", "```\nputus\n```"),
         ] {
-            assert_eq!(whatsapp(markdown), expected, "{markdown}");
+            assert_eq!(whatsapp(markdown, &MARKS), expected, "{markdown}");
         }
     }
 
     #[test]
     fn hostile_markdown_does_not_exhaust_the_stack() {
         let nested = "*a ".repeat(3_000) + &"b* ".repeat(3_000);
-        assert!(!whatsapp(&nested).is_empty());
+        assert!(!whatsapp(&nested, &MARKS).is_empty());
     }
 
     #[test]

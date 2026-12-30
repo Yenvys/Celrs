@@ -78,6 +78,10 @@ Kalau isi `vendor/` diubah, buat ulang patch-nya.
 
 * **Tools**: `.menu` / `.h`, `.ping`, `.info`, `.convert`, `.hd`, `.ocr`, `.rvo`, `.tagall`
   * `.gemini` / `.ai` `<pertanyaan>` (bisa kirim/reply teks, foto, PDF, video, atau voice note): ngobrol dengan Gemini tanpa key. Obrolan dan file terakhir tiap orang di tiap chat diingat sampai 1 jam setelah pesan terakhir. `-i <instruksi> | [pertanyaan]` memasang instruksi, `reset` memulai dari awal
+  * `.claude` / `.cl` `<pertanyaan>` (bisa kirim/reply teks, foto, atau file): ngobrol dengan Claude lewat akun claude.ai sendiri, khusus owner. Balas jawabannya untuk lanjut tanpa command, dan file buatan Claude ikut dikirim. Pertanyaan bisa diawali model dan effort, misalnya `.claude sonnet high <pertanyaan>`
+    * Pasang dulu: `setcookie <cookie sessionKey dari claude.ai>`, lalu `new`
+    * Obrolan: `new [-use]`, `reset`, `list`, `use <link>`, `rename <nama>`, `pin`, `unpin`, `del <link>`
+    * Setelan: `models`, `setmodel`, `seteffort`, `setthinking <on|off>`, `setorg`
   * `.lens` / `.glens` `[link foto] [pertanyaan]` (kirim/reply foto): cari 5 situs teratas yang memuat foto itu lewat Yandex, baca teks di foto lewat Google Lens, plus link Google Lens yang sudah berisi pertanyaannya. Foto ditaruh di tmpfile.link selama 7 hari
   * `.ssweb` `<link> [opsi]`: foto situs, khusus owner. Opsi bisa digabung: `-hp`, `-tablet`, `-full` (seluruh halaman), `-gelap`, `-info`, dan salah satu dari `-pdf`, `-video`, `-el <selector>`. Situs dibuka dengan profil kosong, dan alamat lokal ditolak
 * **Downloader**: `.dl`, `.play`, `.spotify`
@@ -107,6 +111,7 @@ Jangan pakai command ini untuk file rahasia:
 * `.convert tourl`: catbox.moe, tmpfiles.org atau qu.ax (link publik)
 * `.hd`: iloveimg.com, dengan cadangan lokal kalau gagal
 * `.gemini`: gemini.google.com, termasuk pesan dan file yang di-reply
+* `.claude`: claude.ai, termasuk pesan dan file yang di-reply. Cookie login-nya disimpan di `data/state.json`, jadi jangan bagikan file itu
 * `.lens`: tmpfile.link (link publik), lalu dibuka oleh Yandex dan Google Lens
 
 ## Menambah Plugin Baru
