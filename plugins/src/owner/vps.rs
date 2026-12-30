@@ -54,7 +54,7 @@ fn run_shell_quick(script: &str, timeout: Duration) -> Result<String, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn sample_cpu_percent() -> Option<f64> {
+pub(crate) fn sample_cpu_percent() -> Option<f64> {
     fn read_jiffies() -> Option<(u64, u64)> {
         let raw = fs::read_to_string("/proc/stat").ok()?;
         let line = raw.lines().next()?;
@@ -82,12 +82,12 @@ fn sample_cpu_percent() -> Option<f64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sample_cpu_percent() -> Option<f64> {
+pub(crate) fn sample_cpu_percent() -> Option<f64> {
     None
 }
 
 #[cfg(target_os = "linux")]
-fn linux_swap_and_uptime() -> (String, String, String, String) {
+pub(crate) fn linux_swap_and_uptime() -> (String, String, String, String) {
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let mut swap_total = 0u64;
     let mut swap_free = 0u64;
@@ -120,12 +120,12 @@ fn linux_swap_and_uptime() -> (String, String, String, String) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn linux_swap_and_uptime() -> (String, String, String, String) {
+pub(crate) fn linux_swap_and_uptime() -> (String, String, String, String) {
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "host".to_owned());
     ("-".to_owned(), "-".to_owned(), host, std::env::consts::OS.to_owned())
 }
 
-fn format_disk_root() -> String {
+pub(crate) fn format_disk_root() -> String {
     if cfg!(unix)
         && let Ok(out) = run_quick("df", &["-h", "/"], CMD_TIMEOUT)
         && let Some(line) = out.lines().nth(1)

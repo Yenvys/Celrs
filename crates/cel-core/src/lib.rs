@@ -9,7 +9,9 @@ pub use config::{BotConfig, LoginMethod, normalize_digits, normalize_phone_digit
 pub use jid::{is_lid_converted, is_lid_like_jid, parse_target_jid};
 pub use logger::init_logging;
 pub use redact::redact_log;
-pub use sysinfo::{SystemStats, collect_stats, format_bytes, rss_kb};
+pub use sysinfo::{
+    SystemStats, collect_stats, format_bytes, network_bytes, os_name, root_disk_is_ssd, rss_kb,
+};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};

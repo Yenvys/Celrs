@@ -1,4 +1,5 @@
-use cel_core::{collect_stats, format_bytes, messages};
+use crate::owner::vps::{format_disk_root, linux_swap_and_uptime, sample_cpu_percent};
+use cel_core::{collect_stats, format_bytes, messages, network_bytes, os_name, root_disk_is_ssd};
 use cel_plugin_api::{BotResult, CommandScope, PluginContext, cel_plugin};
 
 fn on_off(flag: bool) -> &'static str {
@@ -9,7 +10,7 @@ fn on_off(flag: bool) -> &'static str {
     name = "info",
     aliases = ["info", "i", "botinfo"],
     category = "tools",
-    description = "Statistik sistem, memori, CPU, runtime bot, dan info command",
+    description = "Statistik sistem, CPU, memori, disk, runtime bot, dan info command",
     usage = "[command]"
 )]
 fn handle_info(ctx: &PluginContext) -> BotResult<()> {
@@ -90,16 +91,24 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         _ => "-".to_owned(),
     };
 
-    let cpu_info = match (&stats.cpu_model, stats.load_avg) {
-        (Some(model), Some([l1, l5, l15])) => {
-            format!("{} core ({model}) | Load: {l1:.2}, {l5:.2}, {l15:.2}", stats.cpu_cores)
-        }
-        (Some(model), None) => format!("{} core ({model})", stats.cpu_cores),
-        (None, Some([l1, l5, l15])) => {
-            format!("{} core | Load: {l1:.2}, {l5:.2}, {l15:.2}", stats.cpu_cores)
-        }
-        (None, None) => format!("{} core", stats.cpu_cores),
+    let cpu_pct = sample_cpu_percent().map_or_else(|| "-".to_owned(), |p| format!("{p:.1}%"));
+    let cpu_model = stats.cpu_model.as_deref().unwrap_or("-");
+    let load = stats
+        .load_avg
+        .map_or_else(|| "-".to_owned(), |[l1, l5, l15]| format!("{l1:.2}, {l5:.2}, {l15:.2}"));
+    // The host name stays out: everyone may use this command.
+    let (swap, host_uptime, _, kernel) = linux_swap_and_uptime();
+    let os_name = os_name().unwrap_or_else(|| stats.os.to_owned());
+    let disk_type = match root_disk_is_ssd() {
+        Some(true) => " (SSD)",
+        Some(false) => " (HDD)",
+        None => "",
     };
+    let disk = format_disk_root();
+    let traffic = network_bytes().map_or_else(
+        || "-".to_owned(),
+        |(rx, tx)| format!("↓ {} | ↑ {}", format_bytes(rx), format_bytes(tx)),
+    );
 
     let db_size = rt
         .wa_db_bytes
@@ -151,10 +160,15 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
          > *Mode:* _{}_ | *Prefix:* _{}_\n\
          > *Runtime:* {} | *Total:* {visible_cmds} Commands\n\n\
          ♯ *Sistem & Memori*\n\
-         > *RAM Bot:* {}\n\
-         > *RAM Host:* {}\n\
-         > *CPU:* {}\n\
-         > *Sesi DB:* {}\n\n\
+         > *RAM Bot:* {bot_ram}\n\
+         > *RAM Host:* {host_ram}\n\
+         > *Swap:* {swap}\n\
+         > *Disk{disk_type}:* {disk}\n\
+         > *CPU:* {cpu_pct} | {} core ({cpu_model}) | Load: {load}\n\
+         > *Traffic:* {traffic}\n\
+         > *Sesi DB:* {db_size}\n\
+         > *OS:* {os_name} | *Kernel:* {kernel}\n\
+         > *Uptime VPS:* {host_uptime}\n\n\
          ♯ *Konfigurasi Aktif*\n\
          > *AntiCall:* _{}_ | *AutoRead:* _{}_\n\
          > *TypoSuggest:* _{}_ | *NoPrefix:* _{}_\n\
@@ -171,10 +185,7 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         ctx.actions.current_mode(),
         prefix_disp,
         super::format_uptime(ctx.actions.uptime_secs()),
-        bot_ram,
-        host_ram,
-        cpu_info,
-        db_size,
+        stats.cpu_cores,
         on_off(rt.anti_call),
         on_off(rt.auto_read),
         on_off(rt.typo_suggest),
@@ -187,4 +198,22 @@ fn handle_info(ctx: &PluginContext) -> BotResult<()> {
         ctx.command,
         ctx.prefix
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner::testing::{Recorder, context};
+
+    #[test]
+    fn shows_disk_and_system_without_the_host_name() {
+        let actions = std::sync::Arc::new(Recorder::default());
+        handle_info(&context(&actions, Default::default())).unwrap();
+        let replies = actions.replies.lock().unwrap();
+        for label in ["*OS:*", "*Uptime VPS:*", "*CPU:*", "*Swap:*", "*Disk", "*Traffic:*"] {
+            assert!(replies[0].contains(label), "{label}");
+        }
+        let (_, _, host, _) = linux_swap_and_uptime();
+        assert!(host.is_empty() || !replies[0].contains(&host), "{host}");
+    }
 }

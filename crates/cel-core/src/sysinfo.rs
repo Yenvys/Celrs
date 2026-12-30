@@ -71,6 +71,49 @@ pub fn collect_stats() -> SystemStats {
     }
 }
 
+/// Name of the Linux distribution, e.g. `Debian GNU/Linux 12 (bookworm)`.
+pub fn os_name() -> Option<String> {
+    let raw = std::fs::read_to_string("/etc/os-release").ok()?;
+    let name = raw.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="))?;
+    Some(name.trim_matches('"').to_owned())
+}
+
+/// Bytes received and sent since boot, without the loopback interface.
+pub fn network_bytes() -> Option<(u64, u64)> {
+    Some(sum_network(&std::fs::read_to_string("/proc/net/dev").ok()?))
+}
+
+fn sum_network(raw: &str) -> (u64, u64) {
+    raw.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim() != "lo")
+        .fold((0, 0), |(rx, tx), (_, counters)| {
+            let nth = |n| counters.split_whitespace().nth(n).and_then(|v| v.parse().ok()).unwrap_or(0u64);
+            (rx + nth(0), tx + nth(8))
+        })
+}
+
+/// Whether `/` is on an SSD, as far as the kernel knows.
+pub fn root_disk_is_ssd() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::fs::MetadataExt;
+        let dev = std::fs::metadata("/").ok()?.st_dev();
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        let block = format!("/sys/dev/block/{major}:{minor}");
+        // A partition has no queue of its own, its parent disk does.
+        ["queue", "../queue"]
+            .iter()
+            .find_map(|queue| std::fs::read_to_string(format!("{block}/{queue}/rotational")).ok())
+            .map(|flag| flag.trim() == "0")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 pub fn rss_kb() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -210,6 +253,15 @@ fn windows_rss_kb() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_total_skips_loopback() {
+        let raw = "Inter-|   Receive  |  Transmit\n face |bytes packets|bytes packets\n\
+            lo:   500 1 0 0 0 0 0 0   500 1 0 0 0 0 0 0\n\
+            eth0: 1000 5 0 0 0 0 0 0  200 3 0 0 0 0 0 0\n\
+            eth1:30 5 0 0 0 0 0 0 4 3 0 0 0 0 0 0\n";
+        assert_eq!(sum_network(raw), (1030, 204));
+    }
 
     #[test]
     fn collects_process_and_system_memory_stats() {
