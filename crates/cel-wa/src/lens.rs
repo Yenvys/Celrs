@@ -1,10 +1,12 @@
-//! Finds pages that show a photo: puts it on a temporary host and has Yandex Images look it up.
+//! Finds pages that show a photo and reads the text in it: puts the photo on a temporary host, has
+//! Yandex Images look it up and Google Lens read it.
 //!
-//! Google Lens is only linked. The bot cannot read its results: Google answers a headless browser
-//! with a captcha, and a result page stays empty in any browser but the one that started it.
+//! The matches of Google Lens are only linked. The bot cannot read them: Google answers a headless
+//! browser with a captcha. The link starts a new search for whoever opens it, because a search only
+//! answers to the cookies it was started with.
 
 use crate::ban::BanState;
-use crate::downloader::http::{MultipartValue, get_text, percent_encode, post_multipart};
+use crate::downloader::http::{MultipartValue, get_redirect, get_text, percent_encode, post_multipart};
 use crate::downloader::media::send_checked;
 use crate::media_ops::{IncomingMedia, SourceKind, download_target_media};
 use crate::ssweb::web_url;
@@ -23,9 +25,66 @@ const SEARCH_URL: &str = "https://yandex.com/images/search?rpt=imageview&cbir_pa
 /// Yandex adds this to every address.
 const TRACKING: &str = "utm_medium=organic&utm_source=yandexsmartcamera";
 const MAX_MATCHES: usize = 5;
+/// A photo of a full page would bury the matches. `.ocr` gives the whole text.
+const MAX_TEXT_CHARS: usize = 1500;
+const LANGUAGE: (&str, &str) = ("Accept-Language", "id-ID,id;q=0.9,en;q=0.8");
 
-fn lens_link(photo: &str) -> String {
-    format!("https://lens.google.com/uploadbyurl?url={}", percent_encode(photo))
+fn lens_link(photo: &str, question: &str) -> String {
+    let link = format!("https://lens.google.com/uploadbyurl?url={}", percent_encode(photo));
+    if question.is_empty() { link } else { format!("{link}&q={}", percent_encode(question)) }
+}
+
+/// Value of a query parameter, still percent-encoded.
+fn param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
+    url.split_once('?')?.1.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// Adds the words below `node` to `out`, each with the space or line break that follows it.
+fn collect_words(node: &Value, out: &mut String) {
+    if let (true, Some(word), Some(separator), true) =
+        (node[0].is_array(), node[1].as_str(), node[2].as_str(), node[3][0].is_array())
+    {
+        out.push_str(word);
+        out.push_str(separator);
+    } else if let Some(children) = node.as_array() {
+        children.iter().for_each(|child| collect_words(child, out));
+    }
+}
+
+/// The text Lens found, one block per line. Empty when the photo has none, `None` when the answer
+/// is not the expected one.
+fn read_text(answer: &str) -> Option<String> {
+    let answer: Value = serde_json::from_str(answer.trim_start_matches(")]}'").trim()).ok()?;
+    let found = answer.as_array()?.iter().find(|part| part[0] == "fetch_query_formulation_metadata_response")?;
+    let blocks = found[2][0][0].as_array().map(Vec::as_slice).unwrap_or_default();
+    let lines = blocks.iter().map(|block| {
+        let mut text = String::new();
+        collect_words(block, &mut text);
+        text.trim().to_owned()
+    });
+    Some(lines.filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n"))
+}
+
+/// Starts a Lens search and asks it for the text in the photo. The error is a note for the reader.
+fn text_in(photo: &str) -> Result<String, &'static str> {
+    const UNREADABLE: &str = "Teks di foto sedang tidak bisa dibaca";
+    let started = get_redirect(&lens_link(photo, ""), &[LANGUAGE]);
+    let Ok((300..=399, Some(results), cookies)) = started else {
+        return Err(UNREADABLE);
+    };
+    // Lens leaves out the size of a photo it could not fetch.
+    if param(&results, "vsdim").is_none() || param(&results, "lns_vfs") == Some("d") {
+        return Err("Google tidak bisa membuka foto ini, link Lens di bawah mungkin kosong");
+    }
+    let (Some(search), Some(session)) = (param(&results, "vsrid"), param(&results, "lsessionid")) else {
+        return Err(UNREADABLE);
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let url = format!(
+        "https://lens.google.com/qfmetadata?vsrid={search}&lsessionid={session}&hl=id&qf=CAI%3D&st={now}&vpw=1903&vph=953&source=lens"
+    );
+    let answer = get_text(&url, &[LANGUAGE, ("Referer", &results), ("Cookie", &cookies.join("; "))]);
+    answer.ok().filter(|a| a.status == 200).and_then(|a| read_text(&a.body)).ok_or(UNREADABLE)
 }
 
 fn hosted_photo(status: u16, answer: &[u8]) -> BotResult<String> {
@@ -69,7 +128,7 @@ fn search(photo: &str) -> Option<Vec<(String, String)>> {
     read_matches(&page.body)
 }
 
-fn report(photo: &str, matches: Option<&[(String, String)]>) -> String {
+fn report(photo: &str, question: &str, matches: Option<&[(String, String)]>, text: Result<&str, &str>) -> String {
     let (list, note) = match matches {
         None => ("Daftar situsnya sedang tidak bisa dibaca, coba lewat Google Lens.".to_owned(), ""),
         Some([]) => ("Tidak ada situs yang ketemu, coba lewat Google Lens.".to_owned(), ""),
@@ -79,12 +138,33 @@ fn report(photo: &str, matches: Option<&[(String, String)]>) -> String {
             (lines.join("\n\n"), "> Dari Yandex, bisa ada yang cuma mirip\n")
         }
     };
-    format!("♯ *KECOCOKAN FOTO*\n\n{list}\n\n{note}> Google Lens: {}", lens_link(photo))
+    let (text, warning) = match text {
+        Ok("") => (String::new(), String::new()),
+        Ok(text) => {
+            let cut = if text.chars().count() > MAX_TEXT_CHARS { "… (dipotong)" } else { "" };
+            let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
+            (format!("*Teks di foto:*\n{text}{cut}\n\n"), String::new())
+        }
+        Err(why) => (String::new(), format!("> {why}\n")),
+    };
+    let label = if question.is_empty() { "Google Lens" } else { "Jawaban Google Lens" };
+    format!("♯ *KECOCOKAN FOTO*\n\n{list}\n\n{text}{note}{warning}> {label}: {}", lens_link(photo, question))
 }
 
-/// `query` may hold the address of a photo. Without one the sent or quoted photo is used.
+/// Address of a photo, if there is one, and the question around it.
+fn split_query(query: &str) -> (Option<&str>, String) {
+    let link = query.split_whitespace().find(|word| word.contains("://"));
+    let question: Vec<&str> = query.split_whitespace().filter(|word| Some(*word) != link).collect();
+    (link, question.join(" "))
+}
+
+/// `query` may hold the address of a photo and a question for Lens. Without an address the sent or
+/// quoted photo is used.
 pub async fn search_and_send(msg_ctx: &MessageContext, throttle: &SendThrottle, ban: &BanState, query: &str) -> BotResult<()> {
-    let media = if query.contains("://") {
+    let (link, question) = split_query(query);
+    // Checked first, so a wrong link does not cost a download.
+    let link = link.map(web_url).transpose().map_err(BotError::PluginExec)?;
+    let media = if link.is_some() {
         None
     } else {
         let media = download_target_media(msg_ctx).await?;
@@ -93,13 +173,17 @@ pub async fn search_and_send(msg_ctx: &MessageContext, throttle: &SendThrottle, 
         }
         Some(media)
     };
-    let query = query.to_owned();
     let body = tokio::task::spawn_blocking(move || -> BotResult<String> {
-        let photo = match media {
-            Some(media) => host(&media)?,
-            None => web_url(&query).map_err(BotError::PluginExec)?,
+        let photo = match (link, media) {
+            (Some(link), _) => link,
+            (None, Some(media)) => host(&media)?,
+            (None, None) => return Err(BotError::PluginExec("tidak ada foto".to_owned())),
         };
-        Ok(report(&photo, search(&photo).as_deref()))
+        let (matches, text) = std::thread::scope(|scope| {
+            let text = scope.spawn(|| text_in(&photo));
+            (search(&photo), text.join().unwrap_or(Err("Teks di foto sedang tidak bisa dibaca")))
+        });
+        Ok(report(&photo, &question, matches.as_deref(), text.as_deref().map_err(|why| *why)))
     })
     .await
     .map_err(|e| BotError::PluginExec(format!("worker Lens gagal: {e}")))??;
@@ -121,9 +205,55 @@ mod tests {
     #[test]
     fn photo_address_survives_inside_the_link() {
         assert_eq!(
-            lens_link("https://a.com/x%20y.jpg?b=1&c=2"),
+            lens_link("https://a.com/x%20y.jpg?b=1&c=2", ""),
             "https://lens.google.com/uploadbyurl?url=https%3A%2F%2Fa.com%2Fx%2520y.jpg%3Fb%3D1%26c%3D2"
         );
+        assert_eq!(lens_link("https://a.com", "apa ini?"), "https://lens.google.com/uploadbyurl?url=https%3A%2F%2Fa.com&q=apa%20ini%3F");
+    }
+
+    #[test]
+    fn separates_the_link_from_the_question() {
+        assert_eq!(split_query("https://a.com/x.jpg  beli di mana"), (Some("https://a.com/x.jpg"), "beli di mana".to_owned()));
+        assert_eq!(split_query(" beli di mana "), (None, "beli di mana".to_owned()));
+        assert_eq!(split_query(""), (None, String::new()));
+    }
+
+    #[test]
+    fn reads_parameters_by_their_whole_name() {
+        let url = "https://www.google.com/search?lns_vsrid=x&vsrid=a%3D&vsdim=1,2&hl=";
+        assert_eq!(param(url, "vsrid"), Some("a%3D"));
+        assert_eq!(param(url, "hl"), Some(""));
+        assert_eq!(param(url, "vs"), None);
+        assert_eq!(param("https://a.com", "vsrid"), None);
+    }
+
+    /// Shortened from a real answer.
+    #[test]
+    fn reads_the_text_lens_found() {
+        let answer = r#")]}'
+
+[["fetch_query_formulation_metadata_response",[["DetectedObject-WholeImage",[[0.5,0.5,1,1,null,1]],null,[]]],[[[[[],[[[[[2],"Halo"," ",[[0.09,0.2,0.1,0.09,0,1]]],[[3],"dunia"," ",[[0.23,0.2,0.13,0.09,0,1]]]],[[0.3,0.2,0.5,0.09,0,1]]]],[[0.3,0.2,0.5,0.09,0,1]],null,null,"text:0:a"],[[6],[[[[[8],"kedua","",[[0.1,0.4,0.1,0.09,0,1]]],[[9],":"," ",[[0.2,0.4,0.1,0.09,0,1]]],[[10],"123","",[[0.4,0.4,0.1,0.09,0,1]]]],[[0.2,0.4,0.4,0.09,0,1]]]],[[0.2,0.4,0.4,0.09,0,1]],null,null,"text:0:b"]]],"id"],null],["di",193]]"#;
+        assert_eq!(read_text(answer).as_deref(), Some("Halo dunia\nkedua: 123"));
+    }
+
+    #[test]
+    fn a_photo_without_text_is_not_a_failure() {
+        assert_eq!(read_text(r#")]}'
+
+[["fetch_query_formulation_metadata_response",[],[null,"id"]],["di",1]]"#).as_deref(), Some(""));
+        for broken in ["", "<html>captcha</html>", ")]}'\n[[\"di\",1]]"] {
+            assert_eq!(read_text(broken), None, "{broken}");
+        }
+    }
+
+    #[test]
+    fn reports_text_question_and_warning() {
+        let long = "é".repeat(MAX_TEXT_CHARS + 1);
+        let cut = report("https://a.com/x.jpg", "", None, Ok(&long));
+        assert!(cut.contains("*Teks di foto:*") && cut.contains("(dipotong)"));
+        assert!(!report("https://a.com/x.jpg", "", None, Ok("")).contains("Teks"));
+        let asked = report("https://a.com/x.jpg", "apa ini", None, Err("gagal"));
+        assert!(asked.contains("> gagal\n> Jawaban Google Lens: ") && asked.ends_with("&q=apa%20ini"));
     }
 
     #[test]
@@ -173,7 +303,7 @@ mod tests {
         assert_eq!(read_matches("<html>captcha</html>"), None);
         assert_eq!(read_matches(&page(serde_json::json!([]))), Some(Vec::new()));
         for matches in [None, Some(&[][..])] {
-            assert!(report("https://a.com/x.jpg", matches).contains("https://lens.google.com/"));
+            assert!(report("https://a.com/x.jpg", "", matches, Ok("")).contains("https://lens.google.com/"));
         }
     }
 
@@ -183,7 +313,17 @@ mod tests {
     fn live_search_finds_sites() {
         let photo = "https://upload.wikimedia.org/wikipedia/commons/3/3a/Cat03.jpg";
         let found = search(photo).unwrap();
-        println!("{}", report(photo, Some(&found)));
+        println!("{}", report(photo, "", Some(&found), Ok("")));
         assert_eq!(found.len(), MAX_MATCHES);
+    }
+
+    /// Talks to Google. `LENS_PHOTO` is the address of a photo with text in it.
+    #[test]
+    #[ignore = "butuh internet"]
+    fn live_lens_reads_text() {
+        let photo = std::env::var("LENS_PHOTO").expect("isi LENS_PHOTO");
+        let text = text_in(&photo).unwrap();
+        println!("{text}");
+        assert!(!text.is_empty());
     }
 }

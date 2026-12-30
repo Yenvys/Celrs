@@ -97,6 +97,19 @@ pub fn resolve_redirect_url(url: &str) -> String {
     url.to_owned()
 }
 
+/// Status, `Location` and cookies of a page that answers with a redirect, without following it.
+pub fn get_redirect(url: &str, headers: &[(&str, &str)]) -> BotResult<(u16, Option<String>, Vec<String>)> {
+    let mut req = agent().get(url).config().max_redirects(0).build().header("User-Agent", DEFAULT_UA);
+    for &(k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .call()
+        .map_err(|e| BotError::Download(format!("HTTP GET gagal ({url}): {e}")))?;
+    let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    Ok((resp.status().as_u16(), location, collect_cookies(resp.headers())))
+}
+
 pub fn get_bytes(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> BotResult<Vec<u8>> {
     let mut req = agent().get(url).header("User-Agent", DEFAULT_UA);
     for &(k, v) in headers {
