@@ -32,6 +32,20 @@ fn handle_claude(ctx: &PluginContext) -> BotResult<()> {
         ));
     }
 
+    let query = ctx.query.trim();
+    let word = query.split_whitespace().next().unwrap_or_default();
+    let cookie = if word.eq_ignore_ascii_case("setcookie") { query[word.len()..].trim() } else { query };
+    // A bare session key is a forgotten "setcookie", not a question.
+    if !cookie.is_empty() && (cookie.len() < query.len() || word.starts_with("sk-ant-") || word.starts_with("sessionKey")) {
+        return crate::login::take(ctx, || ctx.actions.set_claude_cookie(cookie));
+    }
+    if cookie.is_empty() && !query.is_empty() {
+        return ctx.reply(messages::warn(&format!(
+            "Isi cookie-nya: _{}{} setcookie <sessionKey>_\n> Cuma bisa di chat ke nomor sendiri. Pesannya langsung dihapus bot.",
+            ctx.prefix, ctx.command
+        )));
+    }
+
     let _ = ctx.react("⏳");
     match ctx.actions.ask_claude(&ctx.query, quoted) {
         Ok(()) => {
@@ -46,5 +60,34 @@ fn handle_claude(ctx: &PluginContext) -> BotResult<()> {
             };
             ctx.reply(messages::error(&why))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner::testing::{Recorder, context};
+    use cel_plugin_api::Caller;
+    use std::sync::Arc;
+
+    /// What was saved, how often the message was deleted, and how many replies quoted it.
+    fn run(is_self_chat: bool, query: &str) -> (Vec<String>, u32, usize) {
+        let actions = Arc::new(Recorder::default());
+        let mut ctx = context(&actions, Caller { is_self_chat, ..Default::default() });
+        ctx.query = query.to_owned();
+        handle_claude(&ctx).unwrap();
+        let saved = actions.cookies.lock().unwrap().clone();
+        (saved, *actions.deleted.lock().unwrap(), actions.replies.lock().unwrap().len())
+    }
+
+    #[test]
+    fn a_cookie_is_deleted_and_saved_only_in_the_own_chat() {
+        for query in ["setcookie sk-ant-1", "SetCookie\nsk-ant-1", "sk-ant-1"] {
+            assert_eq!(run(true, query), (vec!["sk-ant-1".to_owned()], 1, 0), "{query}");
+            assert_eq!(run(false, query), (Vec::new(), 1, 0), "{query}");
+        }
+        assert_eq!(run(true, "setcookie"), (Vec::new(), 0, 1));
+        // A question stays one; the recorder cannot ask Claude, so it answers with an error.
+        assert_eq!(run(true, "apa itu setcookie"), (Vec::new(), 0, 1));
     }
 }

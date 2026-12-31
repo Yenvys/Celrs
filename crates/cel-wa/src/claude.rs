@@ -148,6 +148,11 @@ pub(crate) fn run(
     Claude { host: HOST, state, settings: state.claude() }.run(request, quoted, media)
 }
 
+/// Apart from `run`, whose answer quotes the message of the owner and so would repeat the cookie.
+pub(crate) fn set_cookie(state: &RuntimeState, raw: &str) -> BotResult<String> {
+    Claude { host: HOST, state, settings: state.claude() }.set_cookie(raw)
+}
+
 fn split_word(text: &str) -> (&str, &str) {
     let text = text.trim();
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
@@ -163,9 +168,6 @@ impl Claude<'_> {
     ) -> BotResult<Answer> {
         let (word, rest) = split_word(request);
         let word = word.to_ascii_lowercase();
-        if word == "setcookie" {
-            return self.set_cookie(rest).map(done);
-        }
         if !self.settings.cookie.contains("sessionKey=") {
             return fail("cookie Claude belum dipasang. Pasang lewat _claude setcookie <cookie>_");
         }
@@ -219,7 +221,7 @@ impl Claude<'_> {
             s.org.clone_from(&org);
         })?;
         let next = if self.settings.chat.is_empty() { "\nLanjut buat obrolan lewat _claude new_." } else { "" };
-        Ok(format!("Cookie Claude berfungsi dan sudah disimpan.{next}\nHapus pesan berisi cookie tadi dari chat ini."))
+        Ok(format!("Cookie Claude berfungsi dan sudah disimpan.{next}"))
     }
 
     fn set_org(&mut self, raw: &str) -> BotResult<String> {
@@ -970,8 +972,9 @@ mod tests {
         let asked = || -> Value { serde_json::from_str(&last("/completion ").1).unwrap() };
 
         assert!(run("halo", "", None).unwrap_err().to_string().contains("setcookie"));
-        assert!(run("setcookie cf_clearance=x", "", None).is_err());
-        run(&format!("setcookie sessionKey=sk-ant-1; lastActiveOrg={ORG}"), "", None).unwrap();
+        let set_cookie = |raw: &str| Claude { host: &host, state: &state, settings: state.claude() }.set_cookie(raw);
+        assert!(set_cookie("cf_clearance=x").is_err());
+        set_cookie(&format!("sessionKey=sk-ant-1; lastActiveOrg={ORG}")).unwrap();
         assert_eq!(state.claude().org, ORG);
         assert!(run("halo", "", None).unwrap_err().to_string().contains("belum ada obrolan aktif"));
 

@@ -381,6 +381,10 @@ impl BotActions for WaBotActions {
         Ok(())
     }
 
+    fn set_claude_cookie(&self, raw: &str) -> BotResult<String> {
+        claude::set_cookie(&self.state, raw)
+    }
+
     fn search_photo(&self, query: &str) -> BotResult<()> {
         self.block_on(crate::lens::search_and_send(
             &self.msg_ctx,

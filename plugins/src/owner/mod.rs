@@ -59,6 +59,7 @@ pub(crate) mod testing {
         pub files: Mutex<Vec<Vec<u8>>>,
         /// Whether it is for X, and the text it was read from.
         pub logins: Mutex<Vec<(bool, String)>>,
+        pub cookies: Mutex<Vec<String>>,
         pub deleted: Mutex<u32>,
     }
 
@@ -80,6 +81,10 @@ pub(crate) mod testing {
         fn delete_command(&self) -> BotResult<()> {
             *self.deleted.lock().unwrap() += 1;
             Ok(())
+        }
+        fn set_claude_cookie(&self, raw: &str) -> BotResult<String> {
+            self.cookies.lock().unwrap().push(raw.to_owned());
+            Ok("terpasang".to_owned())
         }
         fn set_rfr_login(&self, is_x: bool, raw: &str) -> BotResult<String> {
             self.logins.lock().unwrap().push((is_x, raw.to_owned()));

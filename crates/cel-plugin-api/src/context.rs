@@ -133,6 +133,12 @@ pub trait BotActions: Send + Sync {
             "Claude tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    /// Tries a claude.ai login cookie, and saves it when it works.
+    fn set_claude_cookie(&self, _raw: &str) -> BotResult<String> {
+        Err(cel_types::BotError::PluginExec(
+            "Claude tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn search_photo(&self, _query: &str) -> BotResult<()> {
         Err(cel_types::BotError::PluginExec(
             "Google Lens tidak tersedia di konteks ini".to_owned(),

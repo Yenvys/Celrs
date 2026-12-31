@@ -1,5 +1,5 @@
 use cel_core::{messages, parse_target_jid};
-use cel_plugin_api::{BotError, BotResult, PluginContext, cel_plugin};
+use cel_plugin_api::{BotResult, PluginContext, cel_plugin};
 
 #[cel_plugin(
     name = "rfr",
@@ -52,21 +52,7 @@ fn handle_claude_watch(ctx: &PluginContext) -> BotResult<()> {
             if raw.is_empty() {
                 return ctx.reply(login_help(ctx, is_x));
             }
-            let deleted = ctx.actions.delete_command().is_ok();
-            let mut text = if !ctx.msg.caller.is_self_chat {
-                messages::error("Token cuma bisa dipasang di chat ke nomor sendiri. Yang tadi tidak disimpan. Kalau ada orang lain di chat ini, login ulang biar token itu mati.")
-            } else {
-                match ctx.actions.set_rfr_login(is_x, raw) {
-                    Ok(report) => messages::ok(&report),
-                    Err(BotError::PluginExec(why)) => messages::error(&why),
-                    Err(err) => messages::error(&err.to_string()),
-                }
-            };
-            if !deleted {
-                text.push_str("\n> Pesan berisi token gagal dihapus, *hapus sendiri sekarang*.");
-            }
-            // A reply would quote the message and show the token again.
-            ctx.actions.send_text(&ctx.msg.caller.chat_jid, &text)
+            crate::login::take(ctx, || ctx.actions.set_rfr_login(is_x, raw))
         }
         Some(source @ ("x" | "twitter" | "t" | "threads")) => {
             ctx.reply(login_help(ctx, matches!(source, "x" | "twitter")))
