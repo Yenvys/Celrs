@@ -4,6 +4,7 @@
 use super::validator::{GuardedResolver, IpAllowFn, resolve_redirect_uri, validate_url};
 use crate::downloader::http::{DEFAULT_UA, MAX_MEDIA_BYTES, collect_cookies};
 use crate::ssweb::guard::is_public;
+use cel_core::format_bytes;
 use cel_plugin_api::{BotError, BotResult};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
@@ -28,12 +29,50 @@ pub struct ContentRangeInfo {
     pub total: Option<u64>,
 }
 
+pub(crate) type CookieJar = HashMap<String, HashMap<String, String>>;
+
+#[derive(Debug)]
+pub(crate) enum FetchErr {
+    SizeLimit { actual: Option<u64>, limit: u64 },
+    Other(BotError),
+}
+
+impl From<BotError> for FetchErr {
+    fn from(err: BotError) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl From<FetchErr> for BotError {
+    fn from(err: FetchErr) -> Self {
+        match err {
+            FetchErr::SizeLimit {
+                actual: Some(actual),
+                limit,
+            } => BotError::Download(format!(
+                "ukuran berkas ({}) melebihi batas maksimum ({})",
+                format_bytes(actual),
+                format_bytes(limit)
+            )),
+            FetchErr::SizeLimit {
+                actual: None,
+                limit,
+            } => BotError::Download(format!(
+                "ukuran berkas melebihi batas maksimum ({})",
+                format_bytes(limit)
+            )),
+            FetchErr::Other(e) => e,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpOptions {
     pub user_agent: String,
     pub referer: Option<String>,
     pub range: Option<String>,
     pub extra_headers: Vec<(String, String)>,
+    pub initial_cookies: CookieJar,
     pub timeout: Duration,
     pub max_redirects: usize,
     pub max_bytes: u64,
@@ -47,6 +86,7 @@ impl Default for HttpOptions {
             referer: None,
             range: None,
             extra_headers: Vec::new(),
+            initial_cookies: HashMap::new(),
             timeout: DEFAULT_TIMEOUT,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_bytes: MAX_MEDIA_BYTES,
@@ -66,7 +106,17 @@ pub struct HttpFetchResponse {
     pub content_range: Option<ContentRangeInfo>,
     pub accept_ranges: bool,
     pub cookies: Vec<String>,
+    pub cookie_jar: CookieJar,
     pub body: Vec<u8>,
+}
+
+pub(crate) fn merge_cookie_jar(dst: &mut CookieJar, src: &CookieJar) {
+    for (domain, pairs) in src {
+        let entry = dst.entry(domain.clone()).or_default();
+        for (k, v) in pairs {
+            entry.insert(k.clone(), v.clone());
+        }
+    }
 }
 
 fn build_agent(allow_ip: IpAllowFn, call_timeout: Duration) -> Agent {
@@ -279,7 +329,7 @@ fn execute_with_redirects(
     let mut current = initial_uri;
     let mut redirect_chain = Vec::new();
     let mut visited = HashSet::from([current.to_string()]);
-    let mut cookie_jar: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut cookie_jar: CookieJar = opts.initial_cookies.clone();
 
     for hop in 0..=opts.max_redirects {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -374,7 +424,7 @@ fn read_bounded_body(
     content_type_is_html: bool,
     enforce_html_cap: bool,
     deadline: Instant,
-) -> Result<Vec<u8>, (Vec<u8>, BotError, bool)> {
+) -> Result<Vec<u8>, (Vec<u8>, FetchErr, bool)> {
     let mut reader = body.into_reader();
     let mut out = Vec::new();
     let mut buf = [0u8; READ_BUF_SIZE];
@@ -384,7 +434,9 @@ fn read_bounded_body(
         if Instant::now() >= deadline {
             return Err((
                 out,
-                BotError::Download("timeout saat mengunduh body respons".to_owned()),
+                FetchErr::Other(BotError::Download(
+                    "timeout saat mengunduh body respons".to_owned(),
+                )),
                 false,
             ));
         }
@@ -399,13 +451,14 @@ fn read_bounded_body(
                 } else {
                     max_bytes
                 };
-                if (out.len() + n) as u64 > effective_cap {
+                let next_len = (out.len() + n) as u64;
+                if next_len > effective_cap {
                     return Err((
                         out,
-                        BotError::Download(format!(
-                            "ukuran respons melebihi batas maksimum ({} MB)",
-                            effective_cap / (1024 * 1024)
-                        )),
+                        FetchErr::SizeLimit {
+                            actual: Some(next_len),
+                            limit: effective_cap,
+                        },
                         false,
                     ));
                 }
@@ -420,7 +473,9 @@ fn read_bounded_body(
                 );
                 return Err((
                     out,
-                    BotError::Download(format!("gagal membaca body respons: {e}")),
+                    FetchErr::Other(BotError::Download(format!(
+                        "gagal membaca body respons: {e}"
+                    ))),
                     resumable,
                 ));
             }
@@ -428,8 +483,11 @@ fn read_bounded_body(
     }
 }
 
-/// Fetches `raw_url` with full URL validation, redirects, headers, Range support, and timeouts.
-pub fn fetch_bytes(raw_url: &str, opts: &HttpOptions) -> BotResult<HttpFetchResponse> {
+/// Fetches `raw_url` while keeping size-limit failures typed so stream handlers can fall back cleanly.
+pub(crate) fn fetch_bytes_checked(
+    raw_url: &str,
+    opts: &HttpOptions,
+) -> Result<HttpFetchResponse, FetchErr> {
     let initial_uri = validate_url(raw_url, opts.allow_ip)?;
     let normalized_range = opts
         .range
@@ -472,13 +530,15 @@ pub fn fetch_bytes(raw_url: &str, opts: &HttpOptions) -> BotResult<HttpFetchResp
 
     let status = hop.response.status().as_u16();
     if status == 416 {
-        return Err(BotError::Download(
+        return Err(FetchErr::Other(BotError::Download(
             "server menolak rentang byte yang diminta (HTTP 416 Range Not Satisfiable)".to_owned(),
-        ));
+        )));
     }
     if !(200..300).contains(&status) {
         let host = hop.final_uri.host().unwrap_or("server");
-        return Err(BotError::Download(format!("HTTP {status} dari {host}")));
+        return Err(FetchErr::Other(BotError::Download(format!(
+            "HTTP {status} dari {host}"
+        ))));
     }
 
     let content_type = header_str(hop.response.headers(), "content-type");
@@ -500,11 +560,10 @@ pub fn fetch_bytes(raw_url: &str, opts: &HttpOptions) -> BotResult<HttpFetchResp
         && effective_opts.range.is_none()
         && total > effective_opts.max_bytes
     {
-        return Err(BotError::Download(format!(
-            "ukuran berkas ({:.1} MB) melebihi batas maksimum ({} MB)",
-            total as f64 / (1024.0 * 1024.0),
-            effective_opts.max_bytes / (1024 * 1024)
-        )));
+        return Err(FetchErr::SizeLimit {
+            actual: Some(total),
+            limit: effective_opts.max_bytes,
+        });
     }
 
     let ct_is_html = content_type
@@ -555,7 +614,10 @@ pub fn fetch_bytes(raw_url: &str, opts: &HttpOptions) -> BotResult<HttpFetchResp
         chunk_loops += 1;
         let offset = body_bytes.len() as u64;
         if offset >= effective_opts.max_bytes {
-            return Err(BotError::Download("ukuran berkas melebihi batas maksimum".to_owned()));
+            return Err(FetchErr::SizeLimit {
+                actual: expected_total,
+                limit: effective_opts.max_bytes,
+            });
         }
         let range_hdr = format!("bytes={offset}-");
         let next_hop = execute_with_redirects(
@@ -571,9 +633,9 @@ pub fn fetch_bytes(raw_url: &str, opts: &HttpOptions) -> BotResult<HttpFetchResp
             break;
         }
         if next_st != 206 && !(next_st == 200 && offset == 0) {
-            return Err(BotError::Download(format!(
+            return Err(FetchErr::Other(BotError::Download(format!(
                 "gagal melanjutkan Range unduhan (HTTP {next_st})"
-            )));
+            ))));
         }
 
         let remaining_cap = effective_opts.max_bytes - offset;
@@ -596,7 +658,13 @@ pub fn fetch_bytes(raw_url: &str, opts: &HttpOptions) -> BotResult<HttpFetchResp
                     body_bytes.extend_from_slice(&partial);
                     resume_retries += 1;
                 } else {
-                    return Err(err);
+                    return Err(match err {
+                        FetchErr::SizeLimit { actual, .. } => FetchErr::SizeLimit {
+                            actual: actual.map(|a| a.saturating_add(offset)),
+                            limit: effective_opts.max_bytes,
+                        },
+                        other => other,
+                    });
                 }
             }
         }
@@ -623,8 +691,14 @@ pub fn fetch_bytes(raw_url: &str, opts: &HttpOptions) -> BotResult<HttpFetchResp
         content_range,
         accept_ranges,
         cookies: final_cookies,
+        cookie_jar: hop.cookie_jar,
         body: body_bytes,
     })
+}
+
+/// Fetches `raw_url` with full URL validation, redirects, headers, Range support, and timeouts.
+pub fn fetch_bytes(raw_url: &str, opts: &HttpOptions) -> BotResult<HttpFetchResponse> {
+    fetch_bytes_checked(raw_url, opts).map_err(Into::into)
 }
 
 pub fn fetch_text(raw_url: &str, opts: &HttpOptions) -> BotResult<(HttpFetchResponse, String)> {
@@ -855,5 +929,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("timeout"), "{err}");
+    }
+
+    #[test]
+    fn size_limit_error_formats_sub_megabyte_limits_without_zero_mb() {
+        let err: BotError = FetchErr::SizeLimit {
+            actual: Some(1_363_148),
+            limit: 524_288,
+        }
+        .into();
+        let msg = err.to_string();
+        assert!(msg.contains("1.3 MB"), "{msg}");
+        assert!(msg.contains("512.0 KB"), "{msg}");
+        assert!(!msg.contains("(0 MB)"), "{msg}");
     }
 }

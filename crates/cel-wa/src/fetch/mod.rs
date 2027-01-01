@@ -16,7 +16,9 @@ use crate::img_fx::ffprobe_bin;
 use crate::img_tools::convert_special_format;
 use crate::media_ops::{run_ffmpeg_convert, send_doc, send_media};
 use crate::throttle::SendThrottle;
-use cel_core::format_bytes;
+use base64::Engine as _;
+use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use cel_core::{format_bytes, unix_now_secs};
 use cel_plugin_api::{BotError, BotResult};
 use cel_router::sanitize_display_text;
 use http_client::{HttpFetchResponse, HttpOptions, fetch_bytes, normalize_range_header};
@@ -285,7 +287,53 @@ enum FetchOutcome {
     },
 }
 
+/// Checks JWT-like signed query tokens (`t=` / `token=`) for an expired `exp` claim without
+/// ever logging or echoing the token itself.
+pub(crate) fn check_signed_token_expiry(url: &str, now_secs: i64, skew_secs: i64) -> BotResult<()> {
+    let Some(query) = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or(q)) else {
+        return Ok(());
+    };
+    for pair in query.split('&') {
+        let Some((key, raw_val)) = pair.split_once('=') else {
+            continue;
+        };
+        if !matches!(key.to_ascii_lowercase().as_str(), "t" | "token") {
+            continue;
+        }
+        let Some((payload_b64, _sig)) = raw_val.split_once('.') else {
+            continue;
+        };
+        let Ok(decoded) = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .or_else(|_| URL_SAFE.decode(payload_b64))
+        else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+            continue;
+        };
+        let Some(raw_exp) = json.get("exp").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let exp_secs = if raw_exp > 1_000_000_000_000 {
+            raw_exp / 1000
+        } else if raw_exp >= 1_000_000_000 {
+            raw_exp
+        } else {
+            continue;
+        };
+        if now_secs > exp_secs.saturating_add(skew_secs) {
+            return Err(BotError::Download(
+                "token pada URL sudah kedaluwarsa".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_fetch_blocking(req: &FetchRequest) -> BotResult<FetchOutcome> {
+    check_signed_token_expiry(&req.url, unix_now_secs(), 60)?;
+
     let mut http_opts = HttpOptions::default();
     if let Some(ref rf) = req.referer {
         http_opts.referer = Some(rf.clone());
@@ -309,7 +357,16 @@ fn resolve_fetch_blocking(req: &FetchRequest) -> BotResult<FetchOutcome> {
         return Ok(FetchOutcome::Platform(resolved));
     }
 
-    let resp = fetch_bytes(&req.url, &http_opts)?;
+    let resp = match fetch_bytes(&req.url, &http_opts) {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 410") {
+                check_signed_token_expiry(&req.url, unix_now_secs(), 0)?;
+            }
+            return Err(err);
+        }
+    };
     if resp.body.is_empty() {
         return Err(BotError::Download("server mengembalikan berkas kosong (0 byte)".to_owned()));
     }
@@ -709,7 +766,11 @@ pub async fn fetch_and_send(
                     let manifest_text = String::from_utf8_lossy(&response.body).into_owned();
                     let final_url = response.final_url.clone();
                     let mut stream_opts = HttpOptions::default();
-                    stream_opts.referer = req.referer.clone();
+                    stream_opts.referer = req
+                        .referer
+                        .clone()
+                        .or_else(|| Some(response.final_url.clone()));
+                    stream_opts.initial_cookies = response.cookie_jar.clone();
                     if let Some(ua) = req.user_agent.clone() {
                         stream_opts.user_agent = ua;
                     }
@@ -835,5 +896,28 @@ mod tests {
         assert!(parse_fetch_request("http://127.0.0.1/secret.png").is_err());
         assert!(parse_fetch_request("file:///etc/passwd").is_err());
         assert!(parse_fetch_request("https://example.com/a.png --unknown").is_err());
+    }
+
+    #[test]
+    fn checks_signed_token_expiry_without_leaking_token() {
+        let future_payload = URL_SAFE_NO_PAD.encode(r#"{"id":"abc","exp":1893456000}"#);
+        let past_payload = URL_SAFE_NO_PAD.encode(r#"{"id":"abc","exp":1700000000}"#);
+        let past_ms_payload = URL_SAFE_NO_PAD.encode(r#"{"id":"abc","exp":1700000000000}"#);
+        let now = 1_798_800_000;
+
+        let ok_url = format!("https://example.com/stream.php?bucket=b&id=abc&t={future_payload}.sig");
+        assert!(check_signed_token_expiry(&ok_url, now, 60).is_ok());
+
+        let exp_url = format!("https://example.com/stream.php?bucket=b&id=abc&t={past_payload}.secret_sig");
+        let err = check_signed_token_expiry(&exp_url, now, 60).unwrap_err().to_string();
+        assert!(err.contains("kedaluwarsa"), "{err}");
+        assert!(!err.contains("secret_sig"), "{err}");
+        assert!(!err.contains(&past_payload), "{err}");
+
+        let exp_ms_url = format!("https://example.com/stream.php?token={past_ms_payload}.sig");
+        assert!(check_signed_token_expiry(&exp_ms_url, now, 60).is_err());
+
+        // Non-JWT tokens are ignored cleanly
+        assert!(check_signed_token_expiry("https://example.com/stream.php?t=plain123", now, 60).is_ok());
     }
 }

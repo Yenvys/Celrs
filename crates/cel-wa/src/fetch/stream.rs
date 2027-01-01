@@ -1,9 +1,12 @@
 //! HLS (.m3u8) and DASH (.mpd) manifest parsers + SSRF-safe segment downloader + local ffmpeg remuxer.
 
-use super::http_client::{HttpOptions, fetch_bytes, fetch_text};
+use super::http_client::{
+    FetchErr, HttpOptions, fetch_bytes_checked, fetch_text, merge_cookie_jar,
+};
 use super::validator::resolve_redirect_uri;
 use crate::downloader::http::MAX_MEDIA_BYTES;
 use crate::downloader::media::{TOOL_TIMEOUT, ffmpeg_bin, mux_video_audio_mp4, run_cli_timeout};
+use cel_core::format_bytes;
 use cel_plugin_api::{BotError, BotResult};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ureq::http::Uri;
 
 const MAX_PLAYLIST_DEPTH: usize = 4;
-const MAX_SEGMENTS: usize = 300;
+const MAX_SEGMENTS: usize = 500;
 const MAX_STREAM_TOTAL_BYTES: u64 = MAX_MEDIA_BYTES;
 
 static STREAM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -164,21 +167,124 @@ pub(crate) fn parse_hls_master(playlist: &str) -> Option<HlsMaster> {
     })
 }
 
-fn select_best_variant(master: &HlsMaster) -> Option<&HlsVariant> {
-    // Prefer <= 720p (ideal for WhatsApp < 64MB), otherwise <= 1080p, otherwise lowest overhead variant.
-    master
+fn rank_hls_variants(master: &HlsMaster) -> Vec<&HlsVariant> {
+    let mut preferred: Vec<&HlsVariant> = master
         .variants
         .iter()
         .filter(|v| v.height > 0 && v.height <= 720)
-        .max_by_key(|v| (v.height, v.bandwidth))
-        .or_else(|| {
-            master
-                .variants
-                .iter()
-                .filter(|v| v.height > 0 && v.height <= 1080)
-                .max_by_key(|v| (v.height, v.bandwidth))
-        })
-        .or_else(|| master.variants.iter().max_by_key(|v| v.bandwidth))
+        .collect();
+    preferred.sort_by_key(|v| std::cmp::Reverse((v.height, v.bandwidth)));
+
+    let mut unknown_res: Vec<&HlsVariant> = master
+        .variants
+        .iter()
+        .filter(|v| v.height == 0)
+        .collect();
+    unknown_res.sort_by_key(|v| std::cmp::Reverse(v.bandwidth));
+
+    let mut high_res: Vec<&HlsVariant> = master
+        .variants
+        .iter()
+        .filter(|v| v.height > 720)
+        .collect();
+    high_res.sort_by_key(|v| (v.height, v.bandwidth));
+
+    preferred.extend(unknown_res);
+    preferred.extend(high_res);
+    preferred
+}
+
+#[cfg(test)]
+fn select_best_variant(master: &HlsMaster) -> Option<&HlsVariant> {
+    rank_hls_variants(master).into_iter().next()
+}
+
+enum TrackError {
+    BudgetExceeded {
+        label: &'static str,
+        downloaded: u64,
+        next_size: Option<u64>,
+        limit: u64,
+        segments: usize,
+    },
+    Other(BotError),
+}
+
+impl From<BotError> for TrackError {
+    fn from(err: BotError) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl From<TrackError> for BotError {
+    fn from(err: TrackError) -> Self {
+        match err {
+            TrackError::BudgetExceeded {
+                label,
+                downloaded,
+                next_size: Some(next_sz),
+                limit,
+                segments,
+            } => BotError::Download(format!(
+                "total ukuran segmen {label} melebihi batas maksimum ({}) setelah mengunduh {} ({segments} segmen, segmen berikutnya {})",
+                format_bytes(limit),
+                format_bytes(downloaded),
+                format_bytes(next_sz)
+            )),
+            TrackError::BudgetExceeded {
+                label,
+                downloaded,
+                next_size: None,
+                limit,
+                segments,
+            } => BotError::Download(format!(
+                "total ukuran segmen {label} melebihi batas maksimum ({}) setelah mengunduh {} ({segments} segmen)",
+                format_bytes(limit),
+                format_bytes(downloaded)
+            )),
+            TrackError::Other(e) => e,
+        }
+    }
+}
+
+/// Picks a safe local extension for an HLS segment or key without copying wrapper extensions
+/// like `.php` or disguised extensions like `.png`/`.jpg` that confuse `ffmpeg`.
+fn choose_local_segment_ext(resolved_url: &str, bytes: &[u8], fallback_ext: &str) -> String {
+    if fallback_ext == "key" {
+        return "key".to_owned();
+    }
+    if bytes.len() >= 377 && bytes[0] == 0x47 && bytes[188] == 0x47 && bytes[376] == 0x47 {
+        return "ts".to_owned();
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return "mp4".to_owned();
+    }
+    if bytes.len() >= 12 && (&bytes[4..8] == b"styp" || &bytes[4..8] == b"moof") {
+        return "m4s".to_owned();
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return "webm".to_owned();
+    }
+    if bytes.starts_with(b"ID3") {
+        return "mp3".to_owned();
+    }
+    if bytes.len() >= 7 && bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0 {
+        return "aac".to_owned();
+    }
+    let url_ext = resolved_url
+        .split(['?', '#'])
+        .next()
+        .and_then(|p| p.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase());
+    if let Some(ref ext) = url_ext
+        && matches!(
+            ext.as_str(),
+            "ts" | "m2ts" | "m4s" | "mp4" | "m4a" | "m4v" | "aac" | "mp3" | "webm" | "fmp4"
+        )
+    {
+        return ext.clone();
+    }
+    fallback_ext.to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,8 +376,9 @@ fn fetch_hls_track_to_local_m3u8(
     opts: &HttpOptions,
     dir: &PathBuf,
     tag: &str,
+    total_limit: u64,
     budget_remaining: &mut u64,
-) -> BotResult<PathBuf> {
+) -> Result<PathBuf, TrackError> {
     let parsed = parse_hls_media_playlist(playlist_text)?;
     let base_uri: Uri = playlist_url
         .parse()
@@ -290,37 +397,49 @@ fn fetch_hls_track_to_local_m3u8(
     let mut last_key: Option<(String, String, Option<String>)> = None;
     let mut file_seq = 0usize;
 
-    let mut download_local = |remote_raw: &str, fallback_ext: &str, rem: &mut u64| -> BotResult<String> {
+    let mut download_local = |remote_raw: &str, fallback_ext: &str, rem: &mut u64| -> Result<String, TrackError> {
         let resolved = resolve_redirect_uri(&base_uri, remote_raw, opts.allow_ip)?.to_string();
         if let Some(existing) = downloaded_files.get(&resolved) {
             return Ok(existing.clone());
         }
         let mut fetch_o = seg_opts.clone();
-        fetch_o.max_bytes = (*rem).min(MAX_STREAM_TOTAL_BYTES);
-        let res = fetch_bytes(&resolved, &fetch_o)?;
+        fetch_o.max_bytes = (*rem).min(total_limit);
+        let res = match fetch_bytes_checked(&resolved, &fetch_o) {
+            Ok(r) => r,
+            Err(FetchErr::SizeLimit { actual, .. }) => {
+                return Err(TrackError::BudgetExceeded {
+                    label: "HLS",
+                    downloaded: total_limit.saturating_sub(*rem),
+                    next_size: actual,
+                    limit: total_limit,
+                    segments: file_seq,
+                });
+            }
+            Err(FetchErr::Other(e)) => return Err(TrackError::Other(e)),
+        };
         if res.body.is_empty() {
-            return Err(BotError::Download("segmen HLS kosong".to_owned()));
+            return Err(TrackError::Other(BotError::Download("segmen HLS kosong".to_owned())));
         }
+        merge_cookie_jar(&mut seg_opts.initial_cookies, &res.cookie_jar);
         *rem = rem.saturating_sub(res.body.len() as u64);
-        let ext = resolved
-            .split(['?', '#'])
-            .next()
-            .and_then(|p| p.rsplit_once('.'))
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .filter(|e| (1..=6).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .unwrap_or_else(|| fallback_ext.to_owned());
+        let ext = choose_local_segment_ext(&res.final_url, &res.body, fallback_ext);
         file_seq += 1;
         let local_name = format!("{tag}_{file_seq:04}.{ext}");
-        std::fs::write(dir.join(&local_name), &res.body)?;
+        std::fs::write(dir.join(&local_name), &res.body)
+            .map_err(|e| TrackError::Other(e.into()))?;
         downloaded_files.insert(resolved, local_name.clone());
         Ok(local_name)
     };
 
     for seg in &parsed.segments {
         if *budget_remaining < 1024 {
-            return Err(BotError::Download(
-                "total ukuran segmen HLS melebihi batas maksimum (85 MB)".to_owned(),
-            ));
+            return Err(TrackError::BudgetExceeded {
+                label: "HLS",
+                downloaded: total_limit.saturating_sub(*budget_remaining),
+                next_size: None,
+                limit: total_limit,
+                segments: file_seq,
+            });
         }
         if seg.discontinuity {
             local_m3u8.push_str("#EXT-X-DISCONTINUITY\n");
@@ -357,77 +476,50 @@ fn fetch_hls_track_to_local_m3u8(
     local_m3u8.push_str("#EXT-X-ENDLIST\n");
 
     let m3u8_path = dir.join(format!("{tag}.m3u8"));
-    std::fs::write(&m3u8_path, local_m3u8)?;
+    std::fs::write(&m3u8_path, local_m3u8).map_err(|e| TrackError::Other(e.into()))?;
     Ok(m3u8_path)
 }
 
-pub fn resolve_hls(
-    playlist_url: &str,
-    initial_body: &str,
+fn resolve_hls_media_attempt(
+    ffmpeg: &str,
+    media_url: &str,
+    media_text: &str,
+    audio_url: Option<&str>,
+    audio_only_hint: bool,
     opts: &HttpOptions,
     stem: &str,
-) -> BotResult<ResolvedStream> {
-    let Some(ffmpeg) = ffmpeg_bin() else {
-        return Err(BotError::Download(
-            "ffmpeg tidak ditemukan di server untuk memproses stream HLS (.m3u8)".to_owned(),
-        ));
-    };
-
-    let mut cur_url = playlist_url.to_owned();
-    let mut cur_text = initial_body.to_owned();
-    let mut audio_url: Option<String> = None;
-    let mut audio_only_hint = false;
-
-    for _ in 0..MAX_PLAYLIST_DEPTH {
-        let Some(master) = parse_hls_master(&cur_text) else {
-            break;
-        };
-        let variant = select_best_variant(&master).ok_or_else(|| {
-            BotError::Download("tidak ada varian stream yang cocok pada master HLS".to_owned())
-        })?;
-        audio_only_hint = variant.is_audio_only;
-
-        let base_uri: Uri = cur_url
-            .parse()
-            .map_err(|_| BotError::Download("URL master HLS tidak valid".to_owned()))?;
-        if let Some(ref group) = variant.audio_group
-            && let Some(raw_aud) = master.audio_tracks.get(group)
-        {
-            audio_url = Some(resolve_redirect_uri(&base_uri, raw_aud, opts.allow_ip)?.to_string());
-        }
-
-        let next_url = resolve_redirect_uri(&base_uri, &variant.uri, opts.allow_ip)?.to_string();
-        let mut pl_opts = opts.clone();
-        pl_opts.referer = opts.referer.clone().or_else(|| Some(cur_url.clone()));
-        let (resp, txt) = fetch_text(&next_url, &pl_opts)?;
-        cur_url = resp.final_url;
-        cur_text = txt;
-    }
-
-    let tmp_dir = TempDirGuard::new("hls")?;
-    let mut budget = opts.max_bytes.min(MAX_STREAM_TOTAL_BYTES);
+    total_limit: u64,
+) -> Result<ResolvedStream, TrackError> {
+    let tmp_dir = TempDirGuard::new("hls").map_err(TrackError::Other)?;
+    let mut budget = total_limit;
     let video_m3u8 = fetch_hls_track_to_local_m3u8(
-        &cur_url,
-        &cur_text,
+        media_url,
+        media_text,
         opts,
         &tmp_dir.0,
         "v",
+        total_limit,
         &mut budget,
     )?;
 
-    let audio_m3u8 = if let Some(ref a_url) = audio_url {
+    let audio_m3u8 = if let Some(a_url) = audio_url {
         let mut a_opts = opts.clone();
-        a_opts.referer = opts.referer.clone().or_else(|| Some(cur_url.clone()));
+        a_opts.referer = opts.referer.clone().or_else(|| Some(media_url.to_owned()));
         if let Ok((a_resp, a_txt)) = fetch_text(a_url, &a_opts) {
-            fetch_hls_track_to_local_m3u8(
+            merge_cookie_jar(&mut a_opts.initial_cookies, &a_resp.cookie_jar);
+            match fetch_hls_track_to_local_m3u8(
                 &a_resp.final_url,
                 &a_txt,
-                opts,
+                &a_opts,
                 &tmp_dir.0,
                 "a",
+                total_limit,
                 &mut budget,
-            )
-            .ok()
+            ) {
+                Ok(p) => Some(p),
+                Err(budget_err @ TrackError::BudgetExceeded { .. }) => return Err(budget_err),
+                Err(TrackError::Other(_)) => None,
+            }
         } else {
             None
         }
@@ -542,16 +634,18 @@ pub fn resolve_hls(
             "ffmpeg hls encode",
         )?;
         if !out.status.success() {
-            return Err(BotError::Download(format!(
+            return Err(TrackError::Other(BotError::Download(format!(
                 "ffmpeg HLS gagal: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            )));
+            ))));
         }
     }
 
-    let bytes = std::fs::read(&out_mp4)?;
+    let bytes = std::fs::read(&out_mp4).map_err(|e| TrackError::Other(e.into()))?;
     if bytes.is_empty() {
-        return Err(BotError::Download("hasil konversi HLS kosong".to_owned()));
+        return Err(TrackError::Other(BotError::Download(
+            "hasil konversi HLS kosong".to_owned(),
+        )));
     }
     Ok(ResolvedStream {
         bytes,
@@ -559,6 +653,129 @@ pub fn resolve_hls(
         mime: "video/mp4".to_owned(),
         filename: format!("{stem}.mp4"),
     })
+}
+
+fn resolve_hls_inner(
+    ffmpeg: &str,
+    playlist_url: &str,
+    initial_body: &str,
+    opts: &HttpOptions,
+    stem: &str,
+    total_limit: u64,
+    depth: usize,
+) -> Result<ResolvedStream, TrackError> {
+    if depth >= MAX_PLAYLIST_DEPTH {
+        return Err(TrackError::Other(BotError::Download(
+            "kedalaman nested playlist HLS melebihi batas".to_owned(),
+        )));
+    }
+
+    let Some(master) = parse_hls_master(initial_body) else {
+        return resolve_hls_media_attempt(
+            ffmpeg,
+            playlist_url,
+            initial_body,
+            None,
+            false,
+            opts,
+            stem,
+            total_limit,
+        );
+    };
+
+    let base_uri: Uri = playlist_url
+        .parse()
+        .map_err(|_| BotError::Download("URL master HLS tidak valid".to_owned()))?;
+    let variants = rank_hls_variants(&master);
+    let mut last_err: Option<TrackError> = None;
+    let mut skipped_over_budget_height: Option<u32> = None;
+
+    for variant in variants {
+        if let Some(failed_h) = skipped_over_budget_height
+            && variant.height >= failed_h
+            && failed_h > 0
+        {
+            continue;
+        }
+        let audio_url = variant
+            .audio_group
+            .as_ref()
+            .and_then(|g| master.audio_tracks.get(g))
+            .and_then(|raw_aud| resolve_redirect_uri(&base_uri, raw_aud, opts.allow_ip).ok())
+            .map(|u| u.to_string());
+
+        let next_url = resolve_redirect_uri(&base_uri, &variant.uri, opts.allow_ip)?.to_string();
+        let mut pl_opts = opts.clone();
+        pl_opts.referer = opts.referer.clone().or_else(|| Some(playlist_url.to_owned()));
+        let (resp, txt) = match fetch_text(&next_url, &pl_opts) {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_err = Some(TrackError::Other(e));
+                continue;
+            }
+        };
+        merge_cookie_jar(&mut pl_opts.initial_cookies, &resp.cookie_jar);
+
+        let attempt = if parse_hls_master(&txt).is_some() {
+            resolve_hls_inner(
+                ffmpeg,
+                &resp.final_url,
+                &txt,
+                &pl_opts,
+                stem,
+                total_limit,
+                depth + 1,
+            )
+        } else {
+            resolve_hls_media_attempt(
+                ffmpeg,
+                &resp.final_url,
+                &txt,
+                audio_url.as_deref(),
+                variant.is_audio_only,
+                &pl_opts,
+                stem,
+                total_limit,
+            )
+        };
+
+        match attempt {
+            Ok(stream) => return Ok(stream),
+            Err(err @ TrackError::BudgetExceeded { .. }) => {
+                if variant.height > 0 {
+                    skipped_over_budget_height = Some(
+                        skipped_over_budget_height.map_or(variant.height, |h| h.min(variant.height)),
+                    );
+                }
+                last_err = Some(err);
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        TrackError::Other(BotError::Download(
+            "tidak ada varian stream yang cocok pada master HLS".to_owned(),
+        ))
+    }))
+}
+
+pub fn resolve_hls(
+    playlist_url: &str,
+    initial_body: &str,
+    opts: &HttpOptions,
+    stem: &str,
+) -> BotResult<ResolvedStream> {
+    let Some(ffmpeg) = ffmpeg_bin() else {
+        return Err(BotError::Download(
+            "ffmpeg tidak ditemukan di server untuk memproses stream HLS (.m3u8)".to_owned(),
+        ));
+    };
+    let total_limit = opts.max_bytes.min(MAX_STREAM_TOTAL_BYTES);
+    resolve_hls_inner(ffmpeg, playlist_url, initial_body, opts, stem, total_limit, 0)
+        .map_err(Into::into)
 }
 
 // ---------------------------------------------------------------------------
@@ -878,35 +1095,60 @@ fn download_dash_track(
     track: &DashTrack,
     base_uri: &Uri,
     opts: &HttpOptions,
+    total_limit: u64,
     budget: &mut u64,
-) -> BotResult<Vec<u8>> {
+) -> Result<Vec<u8>, TrackError> {
     let mut tr_opts = opts.clone();
     tr_opts.referer = opts.referer.clone().or_else(|| Some(base_uri.to_string()));
     let mut out = Vec::new();
+    let mut fetched_count = 0usize;
+
+    let mut fetch_part = |u: &str, rem: &mut u64| -> Result<Vec<u8>, TrackError> {
+        if *rem < 1024 {
+            return Err(TrackError::BudgetExceeded {
+                label: "DASH",
+                downloaded: total_limit.saturating_sub(*rem),
+                next_size: None,
+                limit: total_limit,
+                segments: fetched_count,
+            });
+        }
+        let resolved = resolve_redirect_uri(base_uri, u, opts.allow_ip)?.to_string();
+        tr_opts.max_bytes = (*rem).min(total_limit);
+        match fetch_bytes_checked(&resolved, &tr_opts) {
+            Ok(res) => {
+                merge_cookie_jar(&mut tr_opts.initial_cookies, &res.cookie_jar);
+                *rem = rem.saturating_sub(res.body.len() as u64);
+                fetched_count += 1;
+                Ok(res.body)
+            }
+            Err(FetchErr::SizeLimit { actual, .. }) => Err(TrackError::BudgetExceeded {
+                label: "DASH",
+                downloaded: total_limit.saturating_sub(*rem),
+                next_size: actual,
+                limit: total_limit,
+                segments: fetched_count,
+            }),
+            Err(FetchErr::Other(e)) => Err(TrackError::Other(e)),
+        }
+    };
 
     match &track.source {
         DashTrackSource::SingleUrl(u) => {
-            let resolved = resolve_redirect_uri(base_uri, u, opts.allow_ip)?.to_string();
-            tr_opts.max_bytes = (*budget).min(MAX_STREAM_TOTAL_BYTES);
-            let res = fetch_bytes(&resolved, &tr_opts)?;
-            *budget = budget.saturating_sub(res.body.len() as u64);
-            out = res.body;
+            out = fetch_part(u, budget)?;
         }
         DashTrackSource::SegmentUrls {
             init_url,
             segment_urls,
         } => {
             for u in init_url.iter().chain(segment_urls.iter()) {
-                let resolved = resolve_redirect_uri(base_uri, u, opts.allow_ip)?.to_string();
-                tr_opts.max_bytes = (*budget).min(MAX_STREAM_TOTAL_BYTES);
-                let res = fetch_bytes(&resolved, &tr_opts)?;
-                *budget = budget.saturating_sub(res.body.len() as u64);
-                out.extend_from_slice(&res.body);
+                let part = fetch_part(u, budget)?;
+                out.extend_from_slice(&part);
             }
         }
     }
     if out.is_empty() {
-        return Err(BotError::Download("track DASH kosong".to_owned()));
+        return Err(TrackError::Other(BotError::Download("track DASH kosong".to_owned())));
     }
     Ok(out)
 }
@@ -922,63 +1164,84 @@ pub fn resolve_dash(
         .parse()
         .map_err(|_| BotError::Download("URL manifest DASH tidak valid".to_owned()))?;
 
-    let video_track = tracks
+    let mut video_tracks: Vec<&DashTrack> = tracks
         .iter()
         .filter(|t| t.is_video && t.height > 0 && t.height <= 720)
-        .max_by_key(|t| (t.height, t.bandwidth))
-        .or_else(|| {
-            tracks
-                .iter()
-                .filter(|t| t.is_video && t.height > 0 && t.height <= 1080)
-                .max_by_key(|t| (t.height, t.bandwidth))
-        })
-        .or_else(|| tracks.iter().filter(|t| t.is_video).max_by_key(|t| t.bandwidth));
+        .collect();
+    video_tracks.sort_by_key(|t| std::cmp::Reverse((t.height, t.bandwidth)));
+    let mut other_videos: Vec<&DashTrack> = tracks
+        .iter()
+        .filter(|t| t.is_video && (t.height == 0 || t.height > 720))
+        .collect();
+    other_videos.sort_by_key(|t| (t.height, t.bandwidth));
+    video_tracks.extend(other_videos);
 
     let audio_track = tracks
         .iter()
         .filter(|t| !t.is_video)
         .max_by_key(|t| (t.mime.contains("mp4"), t.bandwidth));
 
-    let mut budget = opts.max_bytes.min(MAX_STREAM_TOTAL_BYTES);
+    let total_limit = opts.max_bytes.min(MAX_STREAM_TOTAL_BYTES);
 
-    match (video_track, audio_track) {
-        (Some(vt), Some(at)) => {
-            let v_bytes = download_dash_track(vt, &base_uri, opts, &mut budget)?;
-            let a_bytes = download_dash_track(at, &base_uri, opts, &mut budget)?;
-            let muxed = mux_video_audio_mp4(&v_bytes, &a_bytes)?;
-            Ok(ResolvedStream {
-                bytes: muxed,
-                is_audio_only: false,
-                mime: "video/mp4".to_owned(),
-                filename: format!("{stem}.mp4"),
-            })
-        }
-        (Some(vt), None) => {
-            let v_bytes = download_dash_track(vt, &base_uri, opts, &mut budget)?;
-            Ok(ResolvedStream {
-                bytes: crate::downloader::media::ensure_mp4_faststart(&v_bytes),
-                is_audio_only: false,
-                mime: "video/mp4".to_owned(),
-                filename: format!("{stem}.mp4"),
-            })
-        }
-        (None, Some(at)) => {
-            let a_bytes = download_dash_track(at, &base_uri, opts, &mut budget)?;
-            let mime = if at.mime.is_empty() {
-                "audio/mp4".to_owned()
-            } else {
-                at.mime.clone()
-            };
-            let ext = if mime.contains("mpeg") { "mp3" } else { "m4a" };
-            Ok(ResolvedStream {
-                bytes: a_bytes,
-                is_audio_only: true,
-                mime,
-                filename: format!("{stem}.{ext}"),
-            })
-        }
-        (None, None) => Err(BotError::Download("manifest DASH tidak berisi track".to_owned())),
+    if video_tracks.is_empty() {
+        let at = audio_track
+            .ok_or_else(|| BotError::Download("manifest DASH tidak berisi track".to_owned()))?;
+        let mut budget = total_limit;
+        let a_bytes = download_dash_track(at, &base_uri, opts, total_limit, &mut budget)?;
+        let mime = if at.mime.is_empty() {
+            "audio/mp4".to_owned()
+        } else {
+            at.mime.clone()
+        };
+        let ext = if mime.contains("mpeg") { "mp3" } else { "m4a" };
+        return Ok(ResolvedStream {
+            bytes: a_bytes,
+            is_audio_only: true,
+            mime,
+            filename: format!("{stem}.{ext}"),
+        });
     }
+
+    let mut last_err: Option<TrackError> = None;
+    for vt in video_tracks {
+        let mut budget = total_limit;
+        let v_bytes = match download_dash_track(vt, &base_uri, opts, total_limit, &mut budget) {
+            Ok(b) => b,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        if let Some(at) = audio_track {
+            let a_bytes = match download_dash_track(at, &base_uri, opts, total_limit, &mut budget) {
+                Ok(b) => b,
+                Err(err @ TrackError::BudgetExceeded { .. }) => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(_) => Vec::new(),
+            };
+            if !a_bytes.is_empty() {
+                let muxed = mux_video_audio_mp4(&v_bytes, &a_bytes)?;
+                return Ok(ResolvedStream {
+                    bytes: muxed,
+                    is_audio_only: false,
+                    mime: "video/mp4".to_owned(),
+                    filename: format!("{stem}.mp4"),
+                });
+            }
+        }
+        return Ok(ResolvedStream {
+            bytes: crate::downloader::media::ensure_mp4_faststart(&v_bytes),
+            is_audio_only: false,
+            mime: "video/mp4".to_owned(),
+            filename: format!("{stem}.mp4"),
+        });
+    }
+
+    Err(last_err
+        .map(Into::into)
+        .unwrap_or_else(|| BotError::Download("manifest DASH tidak berisi track".to_owned())))
 }
 
 #[cfg(test)]
@@ -1179,5 +1442,138 @@ seg1.m4s
         assert!(!dash_res.is_audio_only);
         assert_eq!(dash_res.mime, "video/mp4");
         assert!(dash_res.bytes.len() > 12 && &dash_res.bytes[4..8] == b"ftyp");
+    }
+
+    #[test]
+    fn sniffs_php_and_disguised_segment_extensions_and_falls_back_on_budget() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        // Disguised MPEG-TS packet (0x47 sync bytes at 0, 188, 376) must save as `.ts`, never `.php`/`.png`
+        let mut fake_ts = vec![0u8; 400];
+        fake_ts[0] = 0x47;
+        fake_ts[188] = 0x47;
+        fake_ts[376] = 0x47;
+        assert_eq!(
+            choose_local_segment_ext("https://host/stream.php?seg=1&t=abc", &fake_ts, "ts"),
+            "ts"
+        );
+        assert_eq!(
+            choose_local_segment_ext("https://host/chunk_01.png?t=abc", &fake_ts, "ts"),
+            "ts"
+        );
+        assert_eq!(
+            choose_local_segment_ext("https://host/key.php?id=1", b"1234567890123456", "key"),
+            "key"
+        );
+
+        let Some(ffmpeg) = ffmpeg_bin() else {
+            return;
+        };
+
+        let tmp = TempDirGuard::new("stream_php_test").unwrap();
+        let ts_path = tmp.0.join("small.ts");
+        assert!(
+            Command::new(ffmpeg)
+                .args([
+                    "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=green:s=64x64:d=0.4",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "0.4",
+                    "-c:v", "libx264", "-c:a", "aac", &ts_path.to_string_lossy(), "-y",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let small_ts = Arc::new(std::fs::read(&ts_path).unwrap());
+        let big_payload = Arc::new(vec![0x47u8; 180 * 1024]);
+        let token = "tok_test_123";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let small_c = Arc::clone(&small_ts);
+        let big_c = Arc::clone(&big_payload);
+
+        let master = format!(
+            "#EXTM3U\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n\
+             stream.php?bucket=demo&q=720&t={token}\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360\n\
+             stream.php?bucket=demo&q=360&t={token}\n"
+        );
+        let master_c = master.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let lower = req.to_ascii_lowercase();
+                let req_line = req.lines().next().unwrap_or("");
+                let has_tok = req_line.contains(&format!("t={token}"));
+                let has_cookie = lower.contains("cookie: sid=ok");
+
+                let (status, ctype, body): (&str, &str, Vec<u8>) = if !has_tok {
+                    ("403 Forbidden", "text/plain", b"bad token".to_vec())
+                } else if req_line.contains("q=master") {
+                    ("200 OK", "video/mp4", master_c.as_bytes().to_vec())
+                } else if !has_cookie {
+                    ("403 Forbidden", "text/plain", b"missing cookie".to_vec())
+                } else if req_line.contains("q=720") {
+                    let pl = format!(
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nstream.php?seg=big&t={token}\n#EXT-X-ENDLIST\n"
+                    );
+                    ("200 OK", "application/vnd.apple.mpegurl", pl.into_bytes())
+                } else if req_line.contains("q=360") {
+                    let pl = format!(
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:0.4,\nstream.php?seg=small&t={token}\n#EXT-X-ENDLIST\n"
+                    );
+                    ("200 OK", "application/vnd.apple.mpegurl", pl.into_bytes())
+                } else if req_line.contains("seg=big") {
+                    ("200 OK", "application/octet-stream", big_c.to_vec())
+                } else if req_line.contains("seg=small") {
+                    ("200 OK", "image/png", small_c.to_vec())
+                } else {
+                    ("404 Not Found", "text/plain", Vec::new())
+                };
+
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+
+        let allow_all = |_: std::net::IpAddr| true;
+        let mut cookie_jar = HashMap::new();
+        cookie_jar.insert(
+            "127.0.0.1".to_owned(),
+            HashMap::from([("sid".to_owned(), "ok".to_owned())]),
+        );
+        let opts = HttpOptions {
+            allow_ip: allow_all,
+            initial_cookies: cookie_jar,
+            max_bytes: 120 * 1024, // 720p (180 KB) exceeds budget -> falls back to 360p!
+            ..Default::default()
+        };
+
+        let master_url = format!("http://{addr}/stream.php?bucket=demo&q=master&t={token}");
+        let res = resolve_hls(&master_url, &master, &opts, "stream").unwrap();
+        assert_eq!(res.mime, "video/mp4");
+        assert!(res.bytes.len() > 12 && &res.bytes[4..8] == b"ftyp");
+
+        // When even a single media playlist exceeds budget, error must show real limit (not "0 MB")
+        let too_big_pl = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nstream.php?seg=big&t={token}\n#EXT-X-ENDLIST\n"
+        );
+        let err = resolve_hls(&master_url, &too_big_pl, &opts, "stream")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("total ukuran segmen HLS"), "{err}");
+        assert!(err.contains("120.0 KB"), "{err}");
+        assert!(!err.contains("(0 MB)"), "{err}");
     }
 }
