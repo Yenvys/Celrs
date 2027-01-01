@@ -84,6 +84,11 @@ pub trait BotActions: Send + Sync {
             "downloader tidak tersedia di konteks ini".to_owned(),
         ))
     }
+    fn fetch_url(&self, _request: &str) -> BotResult<()> {
+        Err(cel_types::BotError::Download(
+            "fitur fetch URL tidak tersedia di konteks ini".to_owned(),
+        ))
+    }
     fn yt_search_and_send(&self, _query: &str, _default_format: YoutubeFormat) -> BotResult<()> {
         Err(cel_types::BotError::Download(
             "pencarian YouTube tidak tersedia di konteks ini".to_owned(),

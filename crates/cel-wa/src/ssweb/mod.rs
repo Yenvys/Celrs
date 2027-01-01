@@ -1,7 +1,7 @@
 //! `.ssweb`: photographs a web page with Chromium, driven over the DevTools protocol.
 
 mod chrome;
-mod guard;
+pub(crate) mod guard;
 
 use crate::ban::BanState;
 use crate::media_ops::{run_ffmpeg_io, send_doc, send_media};

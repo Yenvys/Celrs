@@ -108,7 +108,7 @@ async fn connect(host: &str, port: u16, allow: Allow) -> Result<TcpStream, &'sta
         .ok_or("server situsnya tidak bisa dihubungi")
 }
 
-pub(super) fn is_public(ip: IpAddr) -> bool {
+pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();

@@ -227,6 +227,15 @@ impl BotActions for WaBotActions {
         ))
     }
 
+    fn fetch_url(&self, request: &str) -> BotResult<()> {
+        self.block_on(crate::fetch::fetch_and_send(
+            &self.msg_ctx,
+            &self.throttle,
+            &self.ban,
+            request,
+        ))
+    }
+
     fn yt_search_and_send(
         &self,
         query: &str,

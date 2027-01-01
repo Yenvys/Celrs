@@ -7,6 +7,7 @@ pub mod tools;
 /// Ensures the linker retains all plugin static slices registered via `linkme`.
 pub fn link_all() {
     std::hint::black_box(&downloader::dl::PLUGIN_DL);
+    std::hint::black_box(&downloader::fetch::PLUGIN_FETCH);
     std::hint::black_box(&downloader::play::PLUGIN_PLAY);
     std::hint::black_box(&downloader::spotify::PLUGIN_SPOTIFY);
     std::hint::black_box(&tools::claude::PLUGIN_CLAUDE);
