@@ -125,7 +125,7 @@ pub fn extract_mp3_from_bytes(input_bytes: &[u8], input_ext: &str) -> BotResult<
                 "-c:a",
                 "libmp3lame",
                 "-b:a",
-                "192k",
+                "128k",
                 "-f",
                 "mp3",
                 &out_tmp.0.to_string_lossy(),

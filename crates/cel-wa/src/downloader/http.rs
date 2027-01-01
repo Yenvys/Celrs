@@ -12,7 +12,11 @@ pub const MAX_MEDIA_BYTES: u64 = 85 * 1024 * 1024;
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
+static FAST_AGENT: OnceLock<Agent> = OnceLock::new();
 static BOUNDARY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+const RANGE_PROBE_BYTES: usize = 512 * 1024;
+const RANGE_WORKERS: usize = 4;
 
 fn sanitize_header_param(raw: &str) -> String {
     raw.chars()
@@ -23,12 +27,28 @@ fn sanitize_header_param(raw: &str) -> String {
 pub fn agent() -> &'static Agent {
     AGENT.get_or_init(|| {
         Config::builder()
-            .input_buffer_size(16 * 1024)
-            .output_buffer_size(16 * 1024)
-            .max_idle_connections(4)
-            .max_idle_connections_per_host(2)
-            .timeout_connect(Some(Duration::from_secs(10)))
+            .input_buffer_size(64 * 1024)
+            .output_buffer_size(32 * 1024)
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(4)
+            .timeout_connect(Some(Duration::from_secs(8)))
             .timeout_global(Some(Duration::from_secs(45)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    })
+}
+
+/// Short-timeout agent for metadata, search, oEmbed, and player API calls.
+pub fn fast_agent() -> &'static Agent {
+    FAST_AGENT.get_or_init(|| {
+        Config::builder()
+            .input_buffer_size(64 * 1024)
+            .output_buffer_size(16 * 1024)
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(4)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(8)))
             .http_status_as_error(false)
             .build()
             .into()
@@ -54,8 +74,8 @@ pub(crate) fn collect_cookies(headers: &ureq::http::HeaderMap) -> Vec<String> {
         .collect()
 }
 
-pub fn get_text(url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> {
-    let mut req = agent().get(url).header("User-Agent", DEFAULT_UA);
+fn get_text_with(client: &Agent, url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> {
+    let mut req = client.get(url).header("User-Agent", DEFAULT_UA);
     for &(k, v) in headers {
         req = req.header(k, v);
     }
@@ -77,6 +97,14 @@ pub fn get_text(url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> 
         set_cookies,
         body: String::from_utf8_lossy(&bytes).into_owned(),
     })
+}
+
+pub fn get_text(url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> {
+    get_text_with(agent(), url, headers)
+}
+
+pub fn get_text_fast(url: &str, headers: &[(&str, &str)]) -> BotResult<TextResponse> {
+    get_text_with(fast_agent(), url, headers)
 }
 
 pub fn resolve_redirect_url(url: &str) -> String {
@@ -129,6 +157,126 @@ pub fn get_bytes(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> BotResu
         .map_err(|e| BotError::Download(format!("unduh media melebihi batas / gagal: {e}")))
 }
 
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let total = header_val.rsplit('/').next()?.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok()
+}
+
+/// Downloads a media URL using a ranged probe + up to 4 parallel chunks when the server
+/// supports byte ranges (helps avoid YouTube CDN single-stream throttling). Falls back
+/// cleanly to a single GET when ranges aren't supported.
+pub fn get_bytes_ranged(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> BotResult<Vec<u8>> {
+    let probe_end = (RANGE_PROBE_BYTES as u64).min(max_bytes).saturating_sub(1);
+    let range_hdr = format!("bytes=0-{probe_end}");
+    let mut req = agent()
+        .get(url)
+        .header("User-Agent", DEFAULT_UA)
+        .header("Range", &range_hdr);
+    for &(k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .call()
+        .map_err(|e| BotError::Download(format!("unduh media gagal: {e}")))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(BotError::Download(format!("HTTP {status} saat mengunduh media")));
+    }
+
+    let total_opt = if status == 206 {
+        resp.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total)
+    } else {
+        None
+    };
+
+    let first_chunk = resp
+        .into_body()
+        .into_with_config()
+        .limit(max_bytes)
+        .read_to_vec()
+        .map_err(|e| BotError::Download(format!("unduh media melebihi batas / gagal: {e}")))?;
+
+    let Some(total) = total_opt else {
+        return Ok(first_chunk);
+    };
+    if total > max_bytes {
+        return Err(BotError::Download("ukuran media melebihi batas".to_owned()));
+    }
+    let first_len = first_chunk.len() as u64;
+    if first_len >= total || first_len == 0 {
+        return Ok(first_chunk);
+    }
+
+    let remaining = total - first_len;
+    let workers = RANGE_WORKERS.min(((remaining + RANGE_PROBE_BYTES as u64 - 1) / RANGE_PROBE_BYTES as u64) as usize).max(1);
+    let chunk_size = (remaining + workers as u64 - 1) / workers as u64;
+
+    let mut ranges = Vec::with_capacity(workers);
+    let mut cursor = first_len;
+    while cursor < total {
+        let end = (cursor + chunk_size - 1).min(total - 1);
+        ranges.push((cursor, end));
+        cursor = end + 1;
+    }
+
+    let chunks_res: Vec<BotResult<Vec<u8>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .map(|(start, end)| {
+                scope.spawn(move || {
+                    let rh = format!("bytes={start}-{end}");
+                    let mut r = agent()
+                        .get(url)
+                        .header("User-Agent", DEFAULT_UA)
+                        .header("Range", &rh);
+                    for &(k, v) in headers {
+                        r = r.header(k, v);
+                    }
+                    let resp = r
+                        .call()
+                        .map_err(|e| BotError::Download(format!("unduh chunk gagal: {e}")))?;
+                    let st = resp.status().as_u16();
+                    if st != 206 {
+                        return Err(BotError::Download(format!("HTTP {st} saat mengunduh chunk")));
+                    }
+                    let expected = end - start + 1;
+                    let data = resp
+                        .into_body()
+                        .into_with_config()
+                        .limit(expected)
+                        .read_to_vec()
+                        .map_err(|e| BotError::Download(format!("baca chunk gagal: {e}")))?;
+                    if data.len() as u64 != expected {
+                        return Err(BotError::Download("ukuran chunk tidak sesuai".to_owned()));
+                    }
+                    Ok(data)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err(BotError::Download("worker chunk panic".to_owned()))))
+            .collect()
+    });
+
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&first_chunk);
+    for res in chunks_res {
+        let part = match res {
+            Ok(p) => p,
+            Err(_) => return get_bytes(url, headers, max_bytes),
+        };
+        out.extend_from_slice(&part);
+    }
+    Ok(out)
+}
+
 pub fn post_json(
     url: &str,
     payload: &serde_json::Value,
@@ -136,6 +284,15 @@ pub fn post_json(
 ) -> BotResult<TextResponse> {
     let body = serde_json::to_string(payload)?;
     post_raw(url, "application/json", body.as_bytes(), headers)
+}
+
+pub fn post_json_fast(
+    url: &str,
+    payload: &serde_json::Value,
+    headers: &[(&str, &str)],
+) -> BotResult<TextResponse> {
+    let body = serde_json::to_string(payload)?;
+    post_raw_with(fast_agent(), url, "application/json", body.as_bytes(), headers)
 }
 
 pub fn post_form(
@@ -155,13 +312,14 @@ pub fn post_form(
     )
 }
 
-pub fn post_raw(
+fn post_raw_with(
+    client: &Agent,
     url: &str,
     content_type: &str,
     body: &[u8],
     headers: &[(&str, &str)],
 ) -> BotResult<TextResponse> {
-    let mut req = agent()
+    let mut req = client
         .post(url)
         .header("User-Agent", DEFAULT_UA)
         .header("Content-Type", content_type);
@@ -185,6 +343,24 @@ pub fn post_raw(
         set_cookies,
         body: String::from_utf8_lossy(&bytes).into_owned(),
     })
+}
+
+pub fn post_raw(
+    url: &str,
+    content_type: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> BotResult<TextResponse> {
+    post_raw_with(agent(), url, content_type, body, headers)
+}
+
+pub fn post_raw_fast(
+    url: &str,
+    content_type: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> BotResult<TextResponse> {
+    post_raw_with(fast_agent(), url, content_type, body, headers)
 }
 
 pub enum MultipartValue<'a> {

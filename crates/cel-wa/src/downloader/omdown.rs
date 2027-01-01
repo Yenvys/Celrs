@@ -1,6 +1,6 @@
 //! Public web scraper fallback via omdown.site Next.js Server Action (zero API key).
 
-use super::http::{DEFAULT_UA, MAX_MEDIA_BYTES, get_bytes, get_text, post_raw};
+use super::http::{DEFAULT_UA, MAX_MEDIA_BYTES, get_bytes, get_text_fast, post_raw_fast};
 use cel_plugin_api::{BotError, BotResult};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -51,7 +51,7 @@ fn init_session() -> BotResult<(String, String)> {
         return Ok((s.cookies.clone(), s.action_id.clone()));
     }
 
-    let page = get_text(&format!("{BASE_URL}/id"), &[])?;
+    let page = get_text_fast(&format!("{BASE_URL}/id"), &[])?;
     if page.status >= 400 {
         return Err(BotError::Download(format!(
             "omdown session HTTP {}",
@@ -73,13 +73,18 @@ fn init_session() -> BotResult<(String, String)> {
 
 fn discover_action_id(html: &str) -> Option<String> {
     let mut from = 0usize;
+    let mut scanned = 0usize;
     while let Some(pos) = html[from..].find("/_next/static/chunks/") {
+        if scanned >= 12 {
+            break;
+        }
         let abs = from + pos;
         let tail = &html[abs..];
         let end = tail.find(['"', '\''])?;
         let chunk_url = format!("{BASE_URL}{}", &tail[..end]);
         from = abs + end;
-        if let Ok(js) = get_text(&chunk_url, &[])
+        scanned += 1;
+        if let Ok(js) = get_text_fast(&chunk_url, &[])
             && js.body.contains("resolveMediaAction")
             && let Some(id) = find_hex_before_action(&js.body)
         {
@@ -181,24 +186,60 @@ fn make_abs(url: &str) -> String {
     }
 }
 
-pub fn resolve(url: &str, platform: &str) -> BotResult<OmResult> {
-    let (cookies, action_id) = init_session()?;
+fn call_resolve_action(url: &str, platform: &str, cookies: &str, action_id: &str) -> BotResult<super::http::TextResponse> {
     let payload = serde_json::to_string(&[url.trim(), platform, "id"])?;
-    let resp = post_raw(
-        &format!("{BASE_URL}/id"),
+    let mut hdrs = vec![
+        ("Accept", "text/x-component"),
+        ("Next-Action", action_id),
+        ("Next-Router-State-Tree", NEXT_ROUTER_STATE_TREE),
+        ("Origin", BASE_URL),
+    ];
+    let referer = format!("{BASE_URL}/id");
+    hdrs.push(("Referer", referer.as_str()));
+    if !cookies.is_empty() {
+        hdrs.push(("Cookie", cookies));
+    }
+    post_raw_fast(
+        &referer,
         "text/plain;charset=UTF-8",
         payload.as_bytes(),
-        &[
-            ("Accept", "text/x-component"),
-            ("Next-Action", &action_id),
-            ("Next-Router-State-Tree", NEXT_ROUTER_STATE_TREE),
-            ("Origin", BASE_URL),
-            ("Referer", &format!("{BASE_URL}/id")),
-            ("Cookie", &cookies),
-        ],
-    )?;
+        &hdrs,
+    )
+}
+
+pub fn resolve(url: &str, platform: &str) -> BotResult<OmResult> {
+    let cached = SESSION.lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|s| Instant::now() < s.expires_at)
+            .map(|s| (s.cookies.clone(), s.action_id.clone()))
+    });
+
+    let (mut cookies, resp) = if let Some((c, aid)) = cached {
+        let r = call_resolve_action(url, platform, &c, &aid)?;
+        (c, r)
+    } else if let Ok(r) = call_resolve_action(url, platform, "", FALLBACK_ACTION_ID)
+        && r.status < 400
+        && r.body.contains("1:")
+    {
+        if let Ok(mut guard) = SESSION.lock() {
+            *guard = Some(CachedSession {
+                cookies: r.set_cookies.join("; "),
+                action_id: FALLBACK_ACTION_ID.to_owned(),
+                expires_at: Instant::now() + Duration::from_secs(3 * 3600),
+            });
+        }
+        (r.set_cookies.join("; "), r)
+    } else {
+        let (c, aid) = init_session()?;
+        let r = call_resolve_action(url, platform, &c, &aid)?;
+        (c, r)
+    };
+
     if resp.status >= 400 {
         return Err(BotError::Download(format!("omdown HTTP {}", resp.status)));
+    }
+    if cookies.is_empty() && !resp.set_cookies.is_empty() {
+        cookies = resp.set_cookies.join("; ");
     }
 
     let chunks = parse_flight_stream(&resp.body);

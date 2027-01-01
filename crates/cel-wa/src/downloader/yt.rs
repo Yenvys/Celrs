@@ -1,6 +1,6 @@
 //! YouTube downloader (-mp3 / -mp4): optional yt-dlp -> Innertube player -> omdown fallback.
 
-use super::http::{MAX_MEDIA_BYTES, get_bytes, post_json};
+use super::http::{MAX_MEDIA_BYTES, get_bytes_ranged, post_json_fast};
 use super::media::{
     MediaItem, ResolvedDownload, TOOL_TIMEOUT, deliver_download, ensure_mp4_faststart,
     extract_mp3_from_bytes, find_binary, mux_video_audio_mp4, run_cli_timeout,
@@ -23,6 +23,57 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 const SEARCH_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_SEARCH_SESSIONS: usize = 128;
+const VIDEO_ID_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_VIDEO_ID_CACHE: usize = 128;
+const PREFERRED_AUDIO_BITRATE: u64 = 160_000;
+
+static VIDEO_ID_CACHE: LazyLock<Mutex<HashMap<String, (String, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cache_get_video_id(query: &str) -> Option<String> {
+    let key = query.trim().to_ascii_lowercase();
+    let now = Instant::now();
+    let mut map = VIDEO_ID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (id, ts) = map.get(&key)?;
+    if now.saturating_duration_since(*ts) < VIDEO_ID_CACHE_TTL {
+        return Some(id.clone());
+    }
+    map.remove(&key);
+    None
+}
+
+fn cache_set_video_id(query: &str, video_id: &str) {
+    let key = query.trim().to_ascii_lowercase();
+    if key.is_empty() || video_id.len() != 11 {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = VIDEO_ID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_VIDEO_ID_CACHE {
+        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < VIDEO_ID_CACHE_TTL);
+        if map.len() >= MAX_VIDEO_ID_CACHE
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (video_id.to_owned(), now));
+}
+
+pub fn is_not_found_error(err: &BotError) -> bool {
+    err.to_string().to_ascii_lowercase().contains("tidak ditemukan")
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YtSearchItem {
@@ -92,7 +143,7 @@ fn innertube_search_json(query: &str) -> BotResult<Value> {
         },
         "query": query
     });
-    let resp = post_json(
+    let resp = post_json_fast(
         "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
         &payload,
         &[("Origin", "https://www.youtube.com")],
@@ -104,9 +155,14 @@ fn innertube_search_json(query: &str) -> BotResult<Value> {
 }
 
 fn innertube_search_first_id(query: &str) -> BotResult<String> {
+    if let Some(cached) = cache_get_video_id(query) {
+        return Ok(cached);
+    }
     let root = innertube_search_json(query)?;
-    find_first_video_id(&root)
-        .ok_or_else(|| BotError::Download(format!("lagu/video '{query}' tidak ditemukan di YouTube")))
+    let id = find_first_video_id(&root)
+        .ok_or_else(|| BotError::Download(format!("lagu/video '{query}' tidak ditemukan di YouTube")))?;
+    cache_set_video_id(query, &id);
+    Ok(id)
 }
 
 fn extract_yt_text(node: &Value) -> String {
@@ -422,23 +478,68 @@ fn find_first_video_id(val: &Value) -> Option<String> {
 }
 
 pub fn resolve(query_or_url: &str, format: YoutubeFormat) -> BotResult<ResolvedDownload> {
+    resolve_with_id(query_or_url, format).map(|(dl, _)| dl)
+}
+
+pub fn resolve_audio(query_or_url: &str) -> BotResult<(ResolvedDownload, String)> {
+    resolve_with_id(query_or_url, YoutubeFormat::Mp3)
+}
+
+fn resolve_with_id(query_or_url: &str, format: YoutubeFormat) -> BotResult<(ResolvedDownload, String)> {
+    let t0 = Instant::now();
     let video_id = match extract_video_id(query_or_url) {
         Some(id) => id,
         None => innertube_search_first_id(query_or_url)?,
     };
+    let search_ms = t0.elapsed().as_millis();
     let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
 
-    if let Ok(res) = resolve_via_innertube(&video_id, format) {
-        return Ok(res);
+    let t1 = Instant::now();
+    match resolve_via_innertube(&video_id, format) {
+        Ok(res) => {
+            tracing::info!(
+                video_id = %video_id,
+                backend = "innertube",
+                search_ms,
+                dl_ms = t1.elapsed().as_millis(),
+                "yt resolve selesai"
+            );
+            return Ok((res, video_id));
+        }
+        Err(err) => {
+            tracing::debug!(video_id = %video_id, error = %err, "innertube gagal, lanjut fallback");
+        }
     }
 
-    if let Some(bin) = ytdlp_bin()
-        && let Ok(res) = resolve_via_ytdlp(bin, &watch_url, format)
-    {
-        return Ok(res);
+    if let Some(bin) = ytdlp_bin() {
+        let t2 = Instant::now();
+        match resolve_via_ytdlp(bin, &watch_url, format) {
+            Ok(res) => {
+                tracing::info!(
+                    video_id = %video_id,
+                    backend = "yt-dlp",
+                    search_ms,
+                    dl_ms = t2.elapsed().as_millis(),
+                    "yt resolve selesai"
+                );
+                return Ok((res, video_id));
+            }
+            Err(err) => {
+                tracing::debug!(video_id = %video_id, error = %err, "yt-dlp gagal, lanjut omdown");
+            }
+        }
     }
 
-    resolve_via_omdown(&watch_url, format)
+    let t3 = Instant::now();
+    let res = resolve_via_omdown(&watch_url, format)?;
+    tracing::info!(
+        video_id = %video_id,
+        backend = "omdown",
+        search_ms,
+        dl_ms = t3.elapsed().as_millis(),
+        "yt resolve selesai"
+    );
+    Ok((res, video_id))
 }
 
 fn is_mp3_bytes(bytes: &[u8]) -> bool {
@@ -455,75 +556,95 @@ fn is_mp4_audio_bytes(bytes: &[u8]) -> bool {
 fn resolve_via_ytdlp(bin: &str, watch_url: &str, format: YoutubeFormat) -> BotResult<ResolvedDownload> {
     let seq = YTDLP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let ext = match format {
-        YoutubeFormat::Mp3 => "mp3",
-        YoutubeFormat::Mp4 => "mp4",
+    let dir = TempDirGuard(std::env::temp_dir().join(format!("cel_ytdlp_{pid}_{seq}")));
+    std::fs::create_dir_all(&dir.0)?;
+    let out_tmpl = match format {
+        YoutubeFormat::Mp3 => dir.0.join("audio.%(ext)s").to_string_lossy().into_owned(),
+        YoutubeFormat::Mp4 => dir.0.join("video.mp4").to_string_lossy().into_owned(),
     };
-    let out_path = std::env::temp_dir().join(format!("cel_ytdlp_{pid}_{seq}.{ext}"));
-    let out_str = out_path.to_string_lossy().into_owned();
 
     let status = match format {
         YoutubeFormat::Mp3 => run_cli_timeout(
-            Command::new(bin)
-                .args([
-                    "-x",
-                    "--audio-format",
-                    "mp3",
-                    "--audio-quality",
-                    "0",
-                    "--no-playlist",
-                    "--match-filter",
-                    "!is_live",
-                    "--max-filesize",
-                    "80M",
-                    "-o",
-                    &out_str,
-                    watch_url,
-                ]),
+            Command::new(bin).args([
+                "-f",
+                "ba[ext=m4a][abr<=160]/ba[ext=m4a]/ba[abr<=160]/ba",
+                "--no-warnings",
+                "--no-playlist",
+                "--concurrent-fragments",
+                "4",
+                "--match-filter",
+                "!is_live",
+                "--max-filesize",
+                "80M",
+                "-o",
+                &out_tmpl,
+                watch_url,
+            ]),
             TOOL_TIMEOUT,
             "yt-dlp",
         )?,
         YoutubeFormat::Mp4 => run_cli_timeout(
-            Command::new(bin)
-                .args([
-                    "-f",
-                    "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b[height<=720]",
-                    "--merge-output-format",
-                    "mp4",
-                    "--no-playlist",
-                    "--match-filter",
-                    "!is_live",
-                    "--max-filesize",
-                    "80M",
-                    "-o",
-                    &out_str,
-                    watch_url,
-                ]),
+            Command::new(bin).args([
+                "-f",
+                "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b[height<=720]",
+                "--merge-output-format",
+                "mp4",
+                "--no-warnings",
+                "--no-playlist",
+                "--concurrent-fragments",
+                "4",
+                "--match-filter",
+                "!is_live",
+                "--max-filesize",
+                "80M",
+                "-o",
+                &out_tmpl,
+                watch_url,
+            ]),
             TOOL_TIMEOUT,
             "yt-dlp",
         )?,
     };
 
-    if !status.status.success() || !out_path.exists() {
-        let _ = std::fs::remove_file(&out_path);
+    if !status.status.success() {
         return Err(BotError::Download("yt-dlp gagal".to_owned()));
     }
+    let out_path = std::fs::read_dir(&dir.0)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) != Some("part"))
+        .ok_or_else(|| BotError::Download("output yt-dlp kosong".to_owned()))?;
     let bytes = std::fs::read(&out_path)?;
-    let _ = std::fs::remove_file(&out_path);
     if bytes.is_empty() {
         return Err(BotError::Download("output yt-dlp kosong".to_owned()));
     }
 
     match format {
-        YoutubeFormat::Mp3 => Ok(ResolvedDownload {
-            platform: "YouTube MP3",
-            author: None,
-            title: Some(watch_url.to_owned()),
-            items: Vec::new(),
-            audio_bytes: Some(bytes),
-            audio_is_mp3: true,
-            require_audio: false,
-        }),
+        YoutubeFormat::Mp3 => {
+            let (audio, is_mp3) = if is_mp3_bytes(&bytes) {
+                (bytes, true)
+            } else if is_mp4_audio_bytes(&bytes) {
+                (bytes, false)
+            } else {
+                let ext = out_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("webm");
+                match extract_mp3_from_bytes(&bytes, ext) {
+                    Ok(mp3) => (mp3, true),
+                    Err(_) => (bytes, false),
+                }
+            };
+            Ok(ResolvedDownload {
+                platform: "YouTube MP3",
+                author: None,
+                title: Some(watch_url.to_owned()),
+                items: Vec::new(),
+                audio_bytes: Some(audio),
+                audio_is_mp3: is_mp3,
+                require_audio: false,
+            })
+        }
         YoutubeFormat::Mp4 => Ok(ResolvedDownload {
             platform: "YouTube MP4",
             author: None,
@@ -560,7 +681,7 @@ fn innertube_player(video_id: &str) -> BotResult<Value> {
             "contentCheckOk": true,
             "racyCheckOk": true
         });
-        let Ok(resp) = post_json(
+        let Ok(resp) = post_json_fast(
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
             &payload,
             &[("Origin", "https://www.youtube.com")],
@@ -581,6 +702,39 @@ fn innertube_player(video_id: &str) -> BotResult<Value> {
     Err(BotError::Download("Innertube player tidak mengembalikan stream".to_owned()))
 }
 
+fn pick_best_audio_url(adaptive: Option<&Vec<Value>>) -> Option<&str> {
+    let pick_from = |prefix: &str| -> Option<&str> {
+        let candidates: Vec<&Value> = adaptive
+            .into_iter()
+            .flatten()
+            .filter(|f| {
+                f["mimeType"].as_str().is_some_and(|m| m.starts_with(prefix))
+                    && f["url"].as_str().is_some()
+            })
+            .collect();
+        // Prefer standard ~128kbps (itag 140) or highest <= 160kbps for fast downloads & WA uploads.
+        candidates
+            .iter()
+            .copied()
+            .find(|f| prefix == "audio/mp4" && f["itag"].as_u64() == Some(140))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|f| f["bitrate"].as_u64().unwrap_or(0) <= PREFERRED_AUDIO_BITRATE)
+                    .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .min_by_key(|f| f["bitrate"].as_u64().unwrap_or(u64::MAX))
+            })
+            .and_then(|f| f["url"].as_str())
+    };
+    pick_from("audio/mp4").or_else(|| pick_from("audio/"))
+}
+
 fn resolve_via_innertube(video_id: &str, format: YoutubeFormat) -> BotResult<ResolvedDownload> {
     let player = innertube_player(video_id)?;
     let title = player["videoDetails"]["title"]
@@ -595,28 +749,10 @@ fn resolve_via_innertube(video_id: &str, format: YoutubeFormat) -> BotResult<Res
 
     match format {
         YoutubeFormat::Mp3 => {
-            let best_audio = adaptive
-                .into_iter()
-                .flatten()
-                .filter(|f| {
-                    f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/mp4"))
-                        && f["url"].as_str().is_some()
-                })
-                .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))
-                .or_else(|| {
-                    adaptive
-                        .into_iter()
-                        .flatten()
-                        .filter(|f| {
-                            f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/"))
-                                && f["url"].as_str().is_some()
-                        })
-                        .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0))
-                })
-                .and_then(|f| f["url"].as_str())
+            let best_audio = pick_best_audio_url(adaptive)
                 .ok_or_else(|| BotError::Download("stream audio YouTube tidak tersedia".to_owned()))?;
 
-            let raw = get_bytes(best_audio, &[], MAX_MEDIA_BYTES)?;
+            let raw = get_bytes_ranged(best_audio, &[], MAX_MEDIA_BYTES)?;
             let (audio, is_mp3) = if is_mp3_bytes(&raw) {
                 (raw, true)
             } else if is_mp4_audio_bytes(&raw) {
@@ -648,7 +784,7 @@ fn resolve_via_innertube(video_id: &str, format: YoutubeFormat) -> BotResult<Res
                 })
                 .max_by_key(|f| f["height"].as_u64().unwrap_or(0))
                 .and_then(|f| f["url"].as_str())
-                && let Ok(raw) = get_bytes(url, &[], MAX_MEDIA_BYTES)
+                && let Ok(raw) = get_bytes_ranged(url, &[], MAX_MEDIA_BYTES)
             {
                 return Ok(ResolvedDownload {
                     platform: "YouTube MP4",
@@ -688,8 +824,8 @@ fn resolve_via_innertube(video_id: &str, format: YoutubeFormat) -> BotResult<Res
                 .and_then(|f| f["url"].as_str())
                 .ok_or_else(|| BotError::Download("stream audio YouTube tidak tersedia".to_owned()))?;
 
-            let v_bytes = get_bytes(v_url, &[], MAX_MEDIA_BYTES)?;
-            let a_bytes = get_bytes(a_url, &[], MAX_MEDIA_BYTES)?;
+            let v_bytes = get_bytes_ranged(v_url, &[], MAX_MEDIA_BYTES)?;
+            let a_bytes = get_bytes_ranged(a_url, &[], MAX_MEDIA_BYTES)?;
             let muxed = mux_video_audio_mp4(&v_bytes, &a_bytes)?;
 
             Ok(ResolvedDownload {

@@ -1,18 +1,61 @@
 //! Music search & delivery (`play` audio-only and `spotify` thumbnail+info+audio) without external API keys.
 
-use super::http::{MAX_MEDIA_BYTES, extract_meta_content, get_bytes, get_text, percent_encode};
+use super::http::{extract_meta_content, get_bytes, get_text_fast, percent_encode};
 use super::media::send_checked;
 use super::yt;
 use crate::ban::BanState;
 use crate::throttle::SendThrottle;
-use cel_plugin_api::{BotError, BotResult, YoutubeFormat};
+use cel_plugin_api::{BotError, BotResult};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use whatsapp_rust::UploadOptions;
 use whatsapp_rust::bot::MessageContext;
 use whatsapp_rust::media::{AudioOptions, ImageOptions, audio_message, image_message};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::waproto::whatsapp as wa;
+
+const META_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const MAX_META_CACHE: usize = 128;
+const MAX_COVER_BYTES: u64 = 5 * 1024 * 1024;
+
+static META_CACHE: LazyLock<Mutex<HashMap<String, (TrackMeta, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cache_get_meta(key: &str) -> Option<TrackMeta> {
+    let k = key.trim().to_ascii_lowercase();
+    let now = Instant::now();
+    let mut map = META_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (meta, ts) = map.get(&k)?;
+    if now.saturating_duration_since(*ts) < META_CACHE_TTL {
+        return Some(meta.clone());
+    }
+    map.remove(&k);
+    None
+}
+
+fn cache_set_meta(key: &str, meta: &TrackMeta) {
+    let k = key.trim().to_ascii_lowercase();
+    if k.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = META_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_META_CACHE {
+        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < META_CACHE_TTL);
+        if map.len() >= MAX_META_CACHE
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(k, (meta.clone(), now));
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackMeta {
@@ -87,7 +130,10 @@ fn clean_spotify_url(raw: &str) -> Option<String> {
 }
 
 fn lookup_spotify_url(url: &str) -> Option<TrackMeta> {
-    let html_meta = get_text(url, &[("Accept-Language", "en-US,en;q=0.9")]).ok();
+    if let Some(cached) = cache_get_meta(url) {
+        return Some(cached);
+    }
+    let html_meta = get_text_fast(url, &[("Accept-Language", "en-US,en;q=0.9")]).ok();
     if let Some(ref resp) = html_meta
         && resp.status < 400
     {
@@ -96,7 +142,7 @@ fn lookup_spotify_url(url: &str) -> Option<TrackMeta> {
         let cover = extract_meta_content(&resp.body, "og:image");
         if !title.is_empty() {
             let (artist, album, year) = parse_spotify_og_description(&desc);
-            return Some(TrackMeta {
+            let meta = TrackMeta {
                 title,
                 artist,
                 album,
@@ -105,16 +151,18 @@ fn lookup_spotify_url(url: &str) -> Option<TrackMeta> {
                 year,
                 cover_url: cover,
                 source_url: Some(url.to_owned()),
-            });
+            };
+            cache_set_meta(url, &meta);
+            return Some(meta);
         }
     }
 
     let oembed = format!("https://open.spotify.com/oembed?url={}", percent_encode(url));
-    let resp = get_text(&oembed, &[]).ok()?;
+    let resp = get_text_fast(&oembed, &[]).ok()?;
     let v: Value = serde_json::from_str(&resp.body).ok()?;
     let title = v["title"].as_str()?.trim().to_owned();
     let cover_url = v["thumbnail_url"].as_str().map(str::to_owned);
-    Some(TrackMeta {
+    let meta = TrackMeta {
         title,
         artist: String::new(),
         album: String::new(),
@@ -123,15 +171,20 @@ fn lookup_spotify_url(url: &str) -> Option<TrackMeta> {
         year: None,
         cover_url,
         source_url: Some(url.to_owned()),
-    })
+    };
+    cache_set_meta(url, &meta);
+    Some(meta)
 }
 
 fn lookup_itunes_track(query: &str) -> Option<TrackMeta> {
+    if let Some(cached) = cache_get_meta(query) {
+        return Some(cached);
+    }
     let url = format!(
         "https://itunes.apple.com/search?term={}&entity=song&limit=1",
         percent_encode(query)
     );
-    let resp = get_text(&url, &[]).ok()?;
+    let resp = get_text_fast(&url, &[]).ok()?;
     if resp.status >= 400 {
         return None;
     }
@@ -155,7 +208,7 @@ fn lookup_itunes_track(query: &str) -> Option<TrackMeta> {
         .map(|u| u.replace("100x100bb", "600x600bb"));
     let source_url = first["trackViewUrl"].as_str().map(ToOwned::to_owned);
 
-    Some(TrackMeta {
+    let meta = TrackMeta {
         title,
         artist,
         album,
@@ -164,7 +217,19 @@ fn lookup_itunes_track(query: &str) -> Option<TrackMeta> {
         year,
         cover_url,
         source_url,
-    })
+    };
+    cache_set_meta(query, &meta);
+    Some(meta)
+}
+
+fn download_cover(url: Option<&str>) -> Option<Vec<u8>> {
+    let u = url?.trim();
+    if u.is_empty() {
+        return None;
+    }
+    get_bytes(u, &[], MAX_COVER_BYTES)
+        .ok()
+        .filter(|b| !b.is_empty())
 }
 
 pub async fn play_and_send(
@@ -173,24 +238,30 @@ pub async fn play_and_send(
     ban: &BanState,
     query: &str,
 ) -> BotResult<()> {
+    let total_start = Instant::now();
     let q = query.trim().to_owned();
-    let resolved = tokio::task::spawn_blocking(move || yt::resolve(&q, YoutubeFormat::Mp3))
+    let t_res = Instant::now();
+    let (resolved, video_id) = tokio::task::spawn_blocking(move || yt::resolve_audio(&q))
         .await
         .map_err(|e| BotError::Download(format!("worker play gagal: {e}")))??;
+    let resolve_ms = t_res.elapsed().as_millis();
 
     let audio_bytes = resolved
         .audio_bytes
         .ok_or_else(|| BotError::Download("audio tidak tersedia".to_owned()))?;
+    let audio_kb = audio_bytes.len() / 1024;
     let mime = if resolved.audio_is_mp3 {
         "audio/mpeg"
     } else {
         "audio/mp4"
     };
+    let t_up = Instant::now();
     let aud_up = msg_ctx
         .client
         .upload(audio_bytes, MediaType::Audio, UploadOptions::default())
         .await
         .map_err(|e| BotError::WhatsApp(format!("unggah audio gagal: {e}")))?;
+    let upload_ms = t_up.elapsed().as_millis();
     let aud_opts = AudioOptions::default()
         .with_mimetype(mime)
         .with_ptt(false)
@@ -203,6 +274,14 @@ pub async fn play_and_send(
         audio_message(aud_up, aud_opts),
     )
     .await?;
+    tracing::info!(
+        video_id = %video_id,
+        audio_kb,
+        resolve_ms,
+        upload_ms,
+        total_ms = total_start.elapsed().as_millis(),
+        "play selesai"
+    );
     Ok(())
 }
 
@@ -212,62 +291,119 @@ pub async fn spotify_and_send(
     ban: &BanState,
     query: &str,
 ) -> BotResult<()> {
+    let total_start = Instant::now();
     let raw = query.trim().to_owned();
-    let (meta, audio_bytes, is_mp3) = tokio::task::spawn_blocking(move || {
-        let mut meta_opt = clean_spotify_url(&raw).and_then(|u| lookup_spotify_url(&u));
-        if meta_opt.is_none() {
-            meta_opt = lookup_itunes_track(&raw);
-        }
+    let t_fetch = Instant::now();
 
-        let yt_query = match &meta_opt {
-            Some(m) if !m.artist.is_empty() => format!("{} - {} audio", m.artist, m.title),
-            Some(m) => format!("{} audio", m.title),
-            None => raw.clone(),
+    let (meta, audio_bytes, is_mp3, mut cover_bytes, video_id) =
+        if let Some(sp_url) = clean_spotify_url(&raw) {
+            let meta_opt = tokio::task::spawn_blocking(move || lookup_spotify_url(&sp_url))
+                .await
+                .ok()
+                .flatten();
+            let yt_query = match &meta_opt {
+                Some(m) if !m.artist.is_empty() => format!("{} - {} audio", m.artist, m.title),
+                Some(m) => format!("{} audio", m.title),
+                None => raw.clone(),
+            };
+            let cover_url = meta_opt.as_ref().and_then(|m| m.cover_url.clone());
+            let raw_fallback = raw.clone();
+
+            let (yt_res, cover_res) = tokio::join!(
+                tokio::task::spawn_blocking(move || {
+                    yt::resolve_audio(&yt_query).or_else(|err| {
+                        if yt::is_not_found_error(&err) && yt_query != raw_fallback {
+                            yt::resolve_audio(&raw_fallback)
+                        } else {
+                            Err(err)
+                        }
+                    })
+                }),
+                tokio::task::spawn_blocking(move || download_cover(cover_url.as_deref())),
+            );
+            let (resolved, vid) = yt_res
+                .map_err(|e| BotError::Download(format!("worker spotify gagal: {e}")))??;
+            let cover = cover_res.ok().flatten();
+            let raw_audio = resolved
+                .audio_bytes
+                .ok_or_else(|| BotError::Download("audio tidak tersedia".to_owned()))?;
+            let final_meta = meta_opt.unwrap_or_else(|| TrackMeta {
+                title: resolved.title.clone().unwrap_or_else(|| raw.clone()),
+                artist: resolved.author.clone().unwrap_or_default(),
+                album: String::new(),
+                duration_ms: None,
+                genre: None,
+                year: None,
+                cover_url: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+                source_url: Some(format!("https://www.youtube.com/watch?v={vid}")),
+            });
+            (final_meta, raw_audio, resolved.audio_is_mp3, cover, vid)
+        } else {
+            // Plain text query: run iTunes metadata + cover fetch in parallel with YouTube audio resolve.
+            let raw_meta = raw.clone();
+            let raw_yt = raw.clone();
+            let (meta_res, yt_res) = tokio::join!(
+                tokio::task::spawn_blocking(move || {
+                    let meta = lookup_itunes_track(&raw_meta);
+                    let cover = meta
+                        .as_ref()
+                        .and_then(|m| download_cover(m.cover_url.as_deref()));
+                    (meta, cover)
+                }),
+                tokio::task::spawn_blocking(move || yt::resolve_audio(&raw_yt)),
+            );
+            let (resolved, vid) = yt_res
+                .map_err(|e| BotError::Download(format!("worker spotify gagal: {e}")))??;
+            let (meta_opt, cover) = meta_res.ok().unwrap_or((None, None));
+            let raw_audio = resolved
+                .audio_bytes
+                .ok_or_else(|| BotError::Download("audio tidak tersedia".to_owned()))?;
+            let final_meta = meta_opt.unwrap_or_else(|| TrackMeta {
+                title: resolved.title.clone().unwrap_or_else(|| raw.clone()),
+                artist: resolved.author.clone().unwrap_or_default(),
+                album: String::new(),
+                duration_ms: None,
+                genre: None,
+                year: None,
+                cover_url: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+                source_url: Some(format!("https://www.youtube.com/watch?v={vid}")),
+            });
+            (final_meta, raw_audio, resolved.audio_is_mp3, cover, vid)
         };
 
-        let resolved = yt::resolve(&yt_query, YoutubeFormat::Mp3)
-            .or_else(|_| yt::resolve(&raw, YoutubeFormat::Mp3))?;
-        let raw_audio = resolved
-            .audio_bytes
-            .ok_or_else(|| BotError::Download("audio tidak tersedia".to_owned()))?;
-        let (audio, mp3_flag) = (raw_audio, resolved.audio_is_mp3);
-
-        let final_meta = meta_opt.unwrap_or_else(|| TrackMeta {
-            title: resolved.title.clone().unwrap_or_else(|| raw.clone()),
-            artist: resolved.author.clone().unwrap_or_default(),
-            album: String::new(),
-            duration_ms: None,
-            genre: None,
-            year: None,
-            cover_url: yt::extract_video_id(resolved.title.as_deref().unwrap_or(""))
-                .map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
-            source_url: None,
-        });
-
-        Ok::<_, BotError>((final_meta, audio, mp3_flag))
-    })
-    .await
-    .map_err(|e| BotError::Download(format!("worker spotify gagal: {e}")))??;
-
-    let cover_bytes = match meta.cover_url.clone() {
-        Some(url) => tokio::task::spawn_blocking(move || get_bytes(&url, &[], MAX_MEDIA_BYTES).ok())
+    // Only fetch fallback YouTube thumbnail if primary cover wasn't available yet.
+    if cover_bytes.is_none()
+        && let Some(url) = meta.cover_url.clone()
+    {
+        cover_bytes = tokio::task::spawn_blocking(move || download_cover(Some(&url)))
             .await
             .ok()
-            .flatten()
-            .filter(|b| !b.is_empty()),
-        None => None,
-    };
+            .flatten();
+    }
 
+    let fetch_ms = t_fetch.elapsed().as_millis();
+    let audio_kb = audio_bytes.len() / 1024;
     let chat_jid = &msg_ctx.info.source.chat;
     let info_text = meta.format_caption();
     let mut audio_quote = msg_ctx.build_quote_context();
 
-    if let Some(ref thumb) = cover_bytes
-        && let Ok(img_up) = msg_ctx
-            .client
-            .upload(thumb.clone(), MediaType::Image, UploadOptions::default())
-            .await
-    {
+    // Upload cover image and audio bytes concurrently.
+    let t_up = Instant::now();
+    let client = &msg_ctx.client;
+    let cover_upload_fut = async {
+        match cover_bytes {
+            Some(thumb) => client
+                .upload(thumb, MediaType::Image, UploadOptions::default())
+                .await
+                .ok(),
+            None => None,
+        }
+    };
+    let audio_upload_fut = client.upload(audio_bytes, MediaType::Audio, UploadOptions::default());
+    let (img_up_opt, aud_up_res) = tokio::join!(cover_upload_fut, audio_upload_fut);
+    let upload_ms = t_up.elapsed().as_millis();
+
+    if let Some(img_up) = img_up_opt {
         let opts = ImageOptions::default()
             .with_mimetype("image/jpeg")
             .with_caption(&info_text)
@@ -299,11 +435,7 @@ pub async fn spotify_and_send(
         .await;
     }
 
-    let aud_up = msg_ctx
-        .client
-        .upload(audio_bytes, MediaType::Audio, UploadOptions::default())
-        .await
-        .map_err(|e| BotError::WhatsApp(format!("unggah audio gagal: {e}")))?;
+    let aud_up = aud_up_res.map_err(|e| BotError::WhatsApp(format!("unggah audio gagal: {e}")))?;
 
     let mut aud_opts = AudioOptions::default()
         .with_mimetype(if is_mp3 { "audio/mpeg" } else { "audio/mp4" })
@@ -316,6 +448,14 @@ pub async fn spotify_and_send(
     }
 
     send_checked(msg_ctx, throttle, ban, chat_jid, audio_message(aud_up, aud_opts)).await?;
+    tracing::info!(
+        video_id = %video_id,
+        audio_kb,
+        fetch_ms,
+        upload_ms,
+        total_ms = total_start.elapsed().as_millis(),
+        "spotify selesai"
+    );
     Ok(())
 }
 
